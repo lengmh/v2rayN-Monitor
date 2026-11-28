@@ -1,9 +1,9 @@
 diff --git a/cmd/sing-box/cmd_monitor_route_test.go b/cmd/sing-box/cmd_monitor_route_test.go
 new file mode 100644
-index 0000000..653a352
+index 0000000..20943bb
 --- /dev/null
 +++ b/cmd/sing-box/cmd_monitor_route_test.go
-@@ -0,0 +1,192 @@
+@@ -0,0 +1,199 @@
 +package main
 +
 +import (
@@ -112,16 +112,23 @@ index 0000000..653a352
 +		t.Fatal(err)
 +	}
 +	t.Cleanup(func() { _ = rpc.Close() })
-+	client := api.NewStatsServiceClient(rpc)
++	// Match Monitor’s production wire contract, not the upstream generated client’s package name.
++	const queryPath = "/v2ray.core.app.stats.command.StatsService/QueryStats"
 +	read := func(name string) int64 {
 +		t.Helper()
 +		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 +		defer cancel()
-+		result, err := client.GetStats(c, &api.GetStatsRequest{Name: name})
-+		if err != nil || result.GetStat() == nil {
++		var result api.QueryStatsResponse
++		if err := rpc.Invoke(c, queryPath, &api.QueryStatsRequest{Reset_: false}, &result); err != nil {
 +			t.Fatalf("read %s: %v", name, err)
 +		}
-+		return result.GetStat().GetValue()
++		for _, stat := range result.Stat {
++			if stat.GetName() == name {
++				return stat.GetValue()
++			}
++		}
++		t.Fatalf("missing counter %s", name)
++		return 0
 +	}
 +	pair := func(prefix string, up, down int64) {
 +		t.Helper()

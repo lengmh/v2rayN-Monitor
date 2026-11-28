@@ -78,6 +78,8 @@ try {
         throw 'Candidate version mismatch.'
     }
     $binaryVersion | Set-Content -LiteralPath (Join-Path $output 'candidate-version.log') -Encoding utf8NoBOM
+    $coreSha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "Candidate $version SHA-256: $coreSha256"
     [ordered]@{
         monitorCommit = $monitorCommit
         ciHeadCommit = $env:GITHUB_SHA
@@ -90,7 +92,7 @@ try {
         tags = $tags
         buildFlags = $flags + " -s -w -X github.com/sagernet/sing-box/constant.Version=$version"
         version = $version
-        coreSha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+        coreSha256 = $coreSha256
         dependencyManifestsUnchanged = $true
         testsPassed = $true
         requiredTests = $requiredTests
