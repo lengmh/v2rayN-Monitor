@@ -1,97 +1,27 @@
+diff --git a/adapter/monitor.go b/adapter/monitor.go
+index 5efa723..db493e5 100644
 --- a/adapter/monitor.go
 +++ b/adapter/monitor.go
-@@ -19,0 +20,5 @@
-+}
-+
+@@ -21,0 +22,5 @@ type MonitorMeter struct {
 +// Called only by the shared URLTest path; probe and routed-business meters are separate.
 +type MonitorURLTestTracker interface {
 +	MonitorURLTest(Outbound) *MonitorMeter
---- a/experimental/v2rayapi/stats.go
-+++ b/experimental/v2rayapi/stats.go
-@@ -65,0 +66,2 @@
-+		counters["monitor>>>probe>>>urltest>>>member>>>"+member+">>>traffic>>>uplink"] = new(atomic.Int64)
-+		counters["monitor>>>probe>>>urltest>>>member>>>"+member+">>>traffic>>>downlink"] = new(atomic.Int64)
-@@ -70,0 +73,2 @@
-+			counters["monitor>>>probe>>>urltest>>>"+dimension+">>>traffic>>>uplink"] = new(atomic.Int64)
-+			counters["monitor>>>probe>>>urltest>>>"+dimension+">>>traffic>>>downlink"] = new(atomic.Int64)
---- a/experimental/v2rayapi/monitor_members.go
-+++ b/experimental/v2rayapi/monitor_members.go
-@@ -13 +13,2 @@
--	if len(s.monitorMembers) == 0 {
-+	meter := s.newMonitorMeter(matched, "monitor>>>")
-+	if meter == nil {
-@@ -16 +17,12 @@
--	meter := &monitorMemberMeter{service: s}
-+	return adapter.WithMonitorMeter(ctx, meter)
 +}
 +
-+func (s *StatsService) MonitorURLTest(matched adapter.Outbound) *adapter.MonitorMeter {
-+	return s.newMonitorMeter(matched, "monitor>>>probe>>>urltest>>>")
-+}
-+
-+func (s *StatsService) newMonitorMeter(matched adapter.Outbound, prefix string) *adapter.MonitorMeter {
-+	if len(s.monitorMembers) == 0 {
-+		return nil
-+	}
-+	meter := &monitorMemberMeter{service: s, prefix: prefix}
-@@ -20 +32 @@
--	return adapter.WithMonitorMeter(ctx, &adapter.MonitorMeter{
-+	return &adapter.MonitorMeter{
-@@ -24 +36 @@
--	})
-+	}
-@@ -31,0 +44 @@
-+	prefix  string
-@@ -67 +80 @@
--	m.total = pair("monitor>>>" + dimension)
-+	m.total = pair(m.prefix + dimension)
-@@ -69 +82 @@
--		m.member = pair("monitor>>>member>>>" + member)
-+		m.member = pair(m.prefix + "member>>>" + member)
---- a/common/urltest/urltest.go
-+++ b/common/urltest/urltest.go
-@@ -14,0 +15 @@
-+	"github.com/sagernet/sing/common/bufio"
-@@ -18,0 +20 @@
-+	"github.com/sagernet/sing/service"
-@@ -110,0 +113,11 @@
-+	var meter *adapter.MonitorMeter
-+	if server := service.FromContext[adapter.V2RayServer](ctx); server != nil {
-+		if tracker, ok := server.StatsService().(adapter.MonitorURLTestTracker); ok {
-+			if outbound, ok := detour.(adapter.Outbound); ok {
-+				meter = tracker.MonitorURLTest(outbound)
-+			}
-+		}
-+	}
-+	if meter != nil {
-+		ctx = adapter.WithMonitorMeter(ctx, meter)
-+	}
-@@ -118,0 +132,4 @@
-+	}
-+	if meter != nil {
-+		adapter.BindMonitorConnection(ctx, instance)
-+		instance = bufio.NewCounterConn(instance, []N.CountFunc{meter.Download}, []N.CountFunc{meter.Upload})
---- a/experimental/clashapi/proxies.go
-+++ b/experimental/clashapi/proxies.go
-@@ -18,0 +19 @@
-+	"github.com/sagernet/sing/service"
-@@ -228,0 +230,4 @@
-+		// Preserve the API's original test context; attach only the statistics service.
-+		if stats := service.FromContext[adapter.V2RayServer](server.ctx); stats != nil {
-+			ctx = service.ContextWith[adapter.V2RayServer](ctx, stats)
-+		}
+diff --git a/cmd/sing-box/cmd_monitor_stats_test.go b/cmd/sing-box/cmd_monitor_stats_test.go
+index 8b63253..68251b7 100644
 --- a/cmd/sing-box/cmd_monitor_stats_test.go
 +++ b/cmd/sing-box/cmd_monitor_stats_test.go
-@@ -7,0 +8 @@
+@@ -7,0 +8 @@ import (
 +	"github.com/sagernet/sing-box/common/urltest"
-@@ -10,0 +12 @@
+@@ -10,0 +12 @@ import (
 +	"github.com/sagernet/sing/service"
-@@ -11,0 +14,2 @@
+@@ -11,0 +14,2 @@ import (
 +	"net/http"
 +	"net/http/httptest"
-@@ -14,0 +19 @@
+@@ -14,0 +19 @@ import (
 +	"sync/atomic"
-@@ -267,0 +273,163 @@
+@@ -267,0 +273,163 @@ func TestMonitorMembersDisabledPreservesOriginalCounters(t *testing.T) {
 +
 +// Pure loopback HEAD probes. Reference counters observe the stream independently.
 +type monitorURLTestServer struct {
@@ -255,3 +185,85 @@
 +	monitorCheckPair(t, counts, "monitor>>>probe>>>urltest>>>business", leaf.up.Load()-beforeUp, leaf.down.Load()-beforeDown)
 +	monitorCheckPair(t, counts, "monitor>>>business", 0, 0)
 +}
+diff --git a/common/urltest/urltest.go b/common/urltest/urltest.go
+index 73cf13c..26af76e 100644
+--- a/common/urltest/urltest.go
++++ b/common/urltest/urltest.go
+@@ -17,0 +18 @@ import (
++	"github.com/sagernet/sing/common/bufio"
+@@ -21,0 +23 @@ import (
++	"github.com/sagernet/sing/service"
+@@ -126,0 +129,11 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
++	var meter *adapter.MonitorMeter
++	if server := service.FromContext[adapter.V2RayServer](ctx); server != nil {
++		if tracker, ok := server.StatsService().(adapter.MonitorURLTestTracker); ok {
++			if outbound, ok := detour.(adapter.Outbound); ok {
++				meter = tracker.MonitorURLTest(outbound)
++			}
++		}
++	}
++	if meter != nil {
++		ctx = adapter.WithMonitorMeter(ctx, meter)
++	}
+@@ -135,0 +149,4 @@ func urlTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
++	if meter != nil {
++		adapter.BindMonitorConnection(ctx, instance)
++		instance = bufio.NewCounterConn(instance, []N.CountFunc{meter.Download}, []N.CountFunc{meter.Upload})
++	}
+diff --git a/experimental/clashapi/proxies.go b/experimental/clashapi/proxies.go
+index fd8a6e2..0996ed9 100644
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -18,0 +19 @@ import (
++	"github.com/sagernet/sing/service"
+@@ -232,0 +234,4 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request)
++		// Preserve the API's original test context; attach only the statistics service.
++		if stats := service.FromContext[adapter.V2RayServer](server.ctx); stats != nil {
++			ctx = service.ContextWith[adapter.V2RayServer](ctx, stats)
++		}
+diff --git a/experimental/v2rayapi/monitor_members.go b/experimental/v2rayapi/monitor_members.go
+index 88a69fd..c0242bc 100644
+--- a/experimental/v2rayapi/monitor_members.go
++++ b/experimental/v2rayapi/monitor_members.go
+@@ -13 +13,2 @@ func (s *StatsService) MonitorContext(ctx context.Context, matched adapter.Outbo
+-	if len(s.monitorMembers) == 0 {
++	meter := s.newMonitorMeter(matched, "monitor>>>")
++	if meter == nil {
+@@ -16 +17,12 @@ func (s *StatsService) MonitorContext(ctx context.Context, matched adapter.Outbo
+-	meter := &monitorMemberMeter{service: s}
++	return adapter.WithMonitorMeter(ctx, meter)
++}
++
++func (s *StatsService) MonitorURLTest(matched adapter.Outbound) *adapter.MonitorMeter {
++	return s.newMonitorMeter(matched, "monitor>>>probe>>>urltest>>>")
++}
++
++func (s *StatsService) newMonitorMeter(matched adapter.Outbound, prefix string) *adapter.MonitorMeter {
++	if len(s.monitorMembers) == 0 {
++		return nil
++	}
++	meter := &monitorMemberMeter{service: s, prefix: prefix}
+@@ -20 +32 @@ func (s *StatsService) MonitorContext(ctx context.Context, matched adapter.Outbo
+-	return adapter.WithMonitorMeter(ctx, &adapter.MonitorMeter{
++	return &adapter.MonitorMeter{
+@@ -24 +36 @@ func (s *StatsService) MonitorContext(ctx context.Context, matched adapter.Outbo
+-	})
++	}
+@@ -31,0 +44 @@ type monitorMemberMeter struct {
++	prefix  string
+@@ -67 +80 @@ func (m *monitorMemberMeter) bindLocked(outbound adapter.Outbound) {
+-	m.total = pair("monitor>>>" + dimension)
++	m.total = pair(m.prefix + dimension)
+@@ -69 +82 @@ func (m *monitorMemberMeter) bindLocked(outbound adapter.Outbound) {
+-		m.member = pair("monitor>>>member>>>" + member)
++		m.member = pair(m.prefix + "member>>>" + member)
+diff --git a/experimental/v2rayapi/stats.go b/experimental/v2rayapi/stats.go
+index bce7dbc..5c1a76b 100644
+--- a/experimental/v2rayapi/stats.go
++++ b/experimental/v2rayapi/stats.go
+@@ -65,0 +66,2 @@ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
++		counters["monitor>>>probe>>>urltest>>>member>>>"+member+">>>traffic>>>uplink"] = new(atomic.Int64)
++		counters["monitor>>>probe>>>urltest>>>member>>>"+member+">>>traffic>>>downlink"] = new(atomic.Int64)
+@@ -70,0 +73,2 @@ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
++			counters["monitor>>>probe>>>urltest>>>"+dimension+">>>traffic>>>uplink"] = new(atomic.Int64)
++			counters["monitor>>>probe>>>urltest>>>"+dimension+">>>traffic>>>downlink"] = new(atomic.Int64)

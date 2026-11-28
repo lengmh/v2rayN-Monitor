@@ -1,13 +1,6 @@
---- a/cmd/sing-box/cmd_run.go
-+++ b/cmd/sing-box/cmd_run.go
-@@ -95,0 +96,7 @@
-+	}
-+	statsEntry, err := readMonitorStats(optionsList)
-+	if err != nil {
-+		return nil, err
-+	}
-+	if statsEntry != nil {
-+		optionsList = append(optionsList, statsEntry)
+diff --git a/cmd/sing-box/cmd_monitor_stats.go b/cmd/sing-box/cmd_monitor_stats.go
+new file mode 100644
+index 0000000..2935e8f
 --- /dev/null
 +++ b/cmd/sing-box/cmd_monitor_stats.go
 @@ -0,0 +1,85 @@
@@ -96,6 +89,9 @@
 +	}
 +	return &OptionsEntry{content: encoded, path: path, options: options}, nil
 +}
+diff --git a/cmd/sing-box/cmd_monitor_stats_test.go b/cmd/sing-box/cmd_monitor_stats_test.go
+new file mode 100644
+index 0000000..638f658
 --- /dev/null
 +++ b/cmd/sing-box/cmd_monitor_stats_test.go
 @@ -0,0 +1,67 @@
@@ -166,14 +162,28 @@
 +		t.Fatal(err)
 +	}
 +}
+diff --git a/cmd/sing-box/cmd_run.go b/cmd/sing-box/cmd_run.go
+index fecd99a..67f164f 100644
+--- a/cmd/sing-box/cmd_run.go
++++ b/cmd/sing-box/cmd_run.go
+@@ -96,0 +97,7 @@ func readConfig() ([]*OptionsEntry, error) {
++	statsEntry, err := readMonitorStats(optionsList)
++	if err != nil {
++		return nil, err
++	}
++	if statsEntry != nil {
++		optionsList = append(optionsList, statsEntry)
++	}
+diff --git a/experimental/v2rayapi/stats.go b/experimental/v2rayapi/stats.go
+index 6f38fdd..e23b20c 100644
 --- a/experimental/v2rayapi/stats.go
 +++ b/experimental/v2rayapi/stats.go
-@@ -54,0 +55,5 @@
+@@ -54,0 +55,5 @@ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
 +	counters := make(map[string]*atomic.Int64)
 +	for outbound := range outbounds {
 +		counters["outbound>>>"+outbound+">>>traffic>>>uplink"] = new(atomic.Int64)
 +		counters["outbound>>>"+outbound+">>>traffic>>>downlink"] = new(atomic.Int64)
 +	}
-@@ -60 +65 @@
+@@ -60 +65 @@ func NewStatsService(options option.V2RayStatsServiceOptions) *StatsService {
 -		counters:  make(map[string]*atomic.Int64),
 +		counters:  counters,

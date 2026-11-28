@@ -34,7 +34,7 @@ jobs:
           ./extensions/sing-box/build-ci.ps1 -OutputRoot "$env:RUNNER_TEMP/sing-box-extension"
       - uses: actions/upload-artifact@v4
         with:
-          name: sing-box-monitor-test3-windows-amd64
+          name: sing-box-1.14.6-monitor-test.1-windows-amd64
           path: ${{ runner.temp }}/sing-box-extension/artifacts/
           if-no-files-found: error
           retention-days: 14

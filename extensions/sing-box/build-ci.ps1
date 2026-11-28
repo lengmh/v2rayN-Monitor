@@ -4,9 +4,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$revision = '1ac1a339cb1223e9c70eae14c44411c75033c02d'
-$archiveSha256 = '8420c7723828a8d9d062c3fafee28c7b7e0d20a4c904fa7ff283f6e884edd537'
-$version = '1.14.1-monitor-test.5'
+$revision = 'a713aee3058f97f3facc98e85244a3e73c82dca1'
+$archiveSha256 = '744380370e6bbe40337439218e5d497c5311b83fde881cd23eaa0381ade93c7c'
+$version = '1.14.6-monitor-test.1'
 $sourceUrl = "https://codeload.github.com/SagerNet/sing-box/tar.gz/$revision"
 $output = [IO.Path]::GetFullPath($OutputRoot)
 if (Test-Path -LiteralPath $output) { throw 'OutputRoot must be a new directory.' }
@@ -42,7 +42,7 @@ foreach ($name in @('go.mod', 'go.sum')) {
 $patchHashes = @{}
 Push-Location -LiteralPath $source
 try {
-    foreach ($name in @('monitor.patch', 'member-stats.patch', 'member-sidecar.patch', 'probe-stats.patch')) {
+    foreach ($name in @('monitor.patch', 'member-stats.patch', 'member-sidecar.patch', 'probe-stats.patch', 'route-regression.patch')) {
         $patch = Join-Path $PSScriptRoot $name
         $patchHashes[$name] = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash.ToLowerInvariant()
         & git apply --check --unidiff-zero $patch
@@ -58,7 +58,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Core regression failed.' }
     $requiredTests = @('TestMonitorStatsEndpoint', 'TestMonitorMemberBinding',
         'TestMonitorMemberConcurrentIndependentConnections', 'TestMonitorMembersDisabledPreservesOriginalCounters',
-        'TestMonitorMemberSidecar', 'TestMonitorURLTestSeparateCounters', 'TestMonitorURLTestDisabledAndConcurrent')
+        'TestMonitorMemberSidecar', 'TestMonitorURLTestSeparateCounters', 'TestMonitorURLTestDisabledAndConcurrent',
+        'TestMonitorResolvedRouteAndURLTest')
     $testLog = Get-Content -LiteralPath (Join-Path $output 'go-tests.log') -Raw -Encoding utf8
     foreach ($name in $requiredTests) {
         if ($testLog -notmatch "(?m)^--- PASS: $name ") { throw "Required test did not pass: $name" }
@@ -95,7 +96,7 @@ try {
         requiredTests = $requiredTests
         deployed = $false
     } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $artifacts 'build-provenance.json') -Encoding utf8NoBOM
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE'), (Join-Path $PSScriptRoot 'README.md'), $PSCommandPath -Destination $artifacts
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'LICENSE'), (Join-Path $PSScriptRoot 'COPYING'), (Join-Path $PSScriptRoot 'README.md'), $PSCommandPath -Destination $artifacts
 } finally {
     Pop-Location
 }

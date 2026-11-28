@@ -1,0 +1,224 @@
+diff --git a/cmd/sing-box/cmd_monitor_route_test.go b/cmd/sing-box/cmd_monitor_route_test.go
+new file mode 100644
+index 0000000..653a352
+--- /dev/null
++++ b/cmd/sing-box/cmd_monitor_route_test.go
+@@ -0,0 +1,192 @@
++package main
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strconv"
++	"testing"
++	"time"
++
++	box "github.com/sagernet/sing-box"
++	api "github.com/sagernet/sing-box/experimental/v2rayapi"
++	"github.com/sagernet/sing-box/include"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing/common/json"
++	"github.com/sagernet/sing/service"
++
++	"google.golang.org/grpc"
++	"google.golang.org/grpc/credentials/insecure"
++)
++
++// A real core with synthetic, loopback-only HTTP proxies. No publisher or user endpoints.
++func TestMonitorResolvedRouteAndURLTest(t *testing.T) {
++	fakeProxy := func(label string) string {
++		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if r.Method != http.MethodConnect {
++				http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
++				return
++			}
++			c, rw, err := w.(http.Hijacker).Hijack()
++			if err != nil {
++				return
++			}
++			defer c.Close()
++			_ = c.SetDeadline(time.Now().Add(8 * time.Second))
++			_, _ = rw.WriteString("HTTP/1.1 200 Connection established\r\n\r\n")
++			if rw.Flush() != nil {
++				return
++			}
++			if r.Host == "127.0.0.1:2" {
++				if req, err := http.ReadRequest(rw.Reader); err == nil && req.Method == http.MethodHead {
++					_, _ = io.WriteString(c, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
++				}
++				return
++			}
++			for {
++				line, err := rw.ReadString('\n')
++				if err != nil {
++					return
++				}
++				if _, err = io.WriteString(c, label+line); err != nil {
++					return
++				}
++			}
++		}))
++		t.Cleanup(s.Close)
++		return strconv.Itoa(s.Listener.Addr().(*net.TCPAddr).Port)
++	}
++	a, b := fakeProxy("a"), fakeProxy("b")
++	reserve := func() net.Listener {
++		l, err := net.Listen("tcp4", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = l.Close() })
++		return l
++	}
++	inbound, stats := reserve(), reserve()
++	inAddr, statsAddr := inbound.Addr().String(), stats.Addr().String()
++	cfg := fmt.Sprintf(`{
++	  "log":{"disabled":true},
++	  "inbounds":[{"type":"mixed","tag":"fixture","listen":"127.0.0.1","listen_port":%d}],
++	  "outbounds":[
++	    {"type":"http","tag":"a","server":"127.0.0.1","server_port":%s},
++	    {"type":"http","tag":"b","server":"127.0.0.1","server_port":%s},
++	    {"type":"selector","tag":"inner","outbounds":["a","b"]},
++	    {"type":"selector","tag":"proxy","outbounds":["inner"]},
++	    {"type":"urltest","tag":"probe","outbounds":["a","b"],"url":"http://127.0.0.1:2/synthetic"}
++	  ],
++	  "route":{"final":"proxy"},
++	  "experimental":{"v2ray_api":{"listen":%q,"stats":{
++	    "enabled":true,"outbounds":["proxy"],"monitor_members":["a","b"]
++	  }}}
++	}`, inbound.Addr().(*net.TCPAddr).Port, a, b, statsAddr)
++	ctx := include.Context(service.ContextWithDefaultRegistry(context.Background()))
++	opts, err := json.UnmarshalExtendedContext[option.Options](ctx, []byte(cfg))
++	if err != nil {
++		t.Fatal(err)
++	}
++	core, err := box.New(box.Options{Context: ctx, Options: opts})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = core.Close() })
++	_ = inbound.Close()
++	_ = stats.Close()
++	if err = core.Start(); err != nil {
++		t.Fatal(err)
++	}
++	rpc, err := grpc.NewClient(statsAddr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithNoProxy())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = rpc.Close() })
++	client := api.NewStatsServiceClient(rpc)
++	read := func(name string) int64 {
++		t.Helper()
++		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++		defer cancel()
++		result, err := client.GetStats(c, &api.GetStatsRequest{Name: name})
++		if err != nil || result.GetStat() == nil {
++			t.Fatalf("read %s: %v", name, err)
++		}
++		return result.GetStat().GetValue()
++	}
++	pair := func(prefix string, up, down int64) {
++		t.Helper()
++		if got := read(prefix + ">>>traffic>>>uplink"); got != up {
++			t.Fatalf("%s upload: got %d, want %d", prefix, got, up)
++		}
++		if got := read(prefix + ">>>traffic>>>downlink"); got != down {
++			t.Fatalf("%s download: got %d, want %d", prefix, got, down)
++		}
++	}
++	probe := "monitor>>>probe>>>urltest>>>member>>>"
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		if read(probe+"a>>>traffic>>>downlink") > 0 && read(probe+"b>>>traffic>>>downlink") > 0 {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("startup URLTest did not produce both independent probe counts")
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	pair("monitor>>>business", 0, 0)
++	pair("outbound>>>proxy", 0, 0)
++
++	open := func() (net.Conn, *bufio.Reader) {
++		t.Helper()
++		c, err := net.DialTimeout("tcp", inAddr, 2*time.Second)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { _ = c.Close() })
++		_ = c.SetDeadline(time.Now().Add(5 * time.Second))
++		if _, err = io.WriteString(c, "CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n"); err != nil {
++			t.Fatal(err)
++		}
++		r := bufio.NewReader(c)
++		response, err := http.ReadResponse(r, &http.Request{Method: http.MethodConnect})
++		if err != nil || response.StatusCode != http.StatusOK {
++			t.Fatalf("CONNECT: %v, %v", response, err)
++		}
++		return c, r
++	}
++	echo := func(c net.Conn, r *bufio.Reader, tag string) {
++		t.Helper()
++		if _, err := io.WriteString(c, "ping\n"); err != nil {
++			t.Fatal(err)
++		}
++		if line, err := r.ReadString('\n'); err != nil || line != tag+"ping\n" {
++			t.Fatalf("expected %s proxy, got %q (%v)", tag, line, err)
++		}
++	}
++	old, oldReader := open()
++	echo(old, oldReader, "a")
++	selected, ok := core.Outbound().Outbound("inner")
++	if !ok || !selected.(interface{ SelectOutbound(string) bool }).SelectOutbound("b") {
++		t.Fatal("could not switch synthetic selector to b")
++	}
++	current, currentReader := open()
++	echo(current, currentReader, "b")
++	echo(old, oldReader, "a")
++	// A socket reader may wake before the writing goroutine reports its final byte count.
++	deadline = time.Now().Add(2 * time.Second)
++	for read("outbound>>>proxy>>>traffic>>>downlink") < 18 && time.Now().Before(deadline) {
++		time.Sleep(10 * time.Millisecond)
++	}
++	pair("monitor>>>member>>>a", 10, 12)
++	pair("monitor>>>member>>>b", 5, 6)
++	pair("monitor>>>business", 15, 18)
++	pair("outbound>>>proxy", 15, 18)
++	pair("monitor>>>unknown", 0, 0)
++	if read("monitor>>>probe>>>urltest>>>business>>>traffic>>>uplink") == 0 {
++		t.Fatal("probe upload counter stayed zero")
++	}
++}
+diff --git a/cmd/sing-box/cmd_monitor_stats_test.go b/cmd/sing-box/cmd_monitor_stats_test.go
+index 68251b7..02b18ca 100644
+--- a/cmd/sing-box/cmd_monitor_stats_test.go
++++ b/cmd/sing-box/cmd_monitor_stats_test.go
+@@ -12,0 +13 @@ import (
++	"io"
+@@ -95,2 +96,7 @@ type monitorSyntheticGroup struct{ monitorSyntheticOutbound }
+-func (g *monitorSyntheticGroup) Now() string   { panic("instantaneous group selection must not be read") }
+-func (g *monitorSyntheticGroup) All() []string { return []string{"a", "b"} }
++var _ adapter.OutboundGroup = (*monitorSyntheticGroup)(nil)
++
++func (*monitorSyntheticGroup) Selected(string) adapter.Outbound {
++	panic("meter must use connection evidence, not current group selection")
++}
++func (*monitorSyntheticGroup) AttachConnection(io.Closer) func() { panic("not a routing fixture") }
++func (g *monitorSyntheticGroup) All() []string                   { return []string{"a", "b"} }
+@@ -321,2 +327,7 @@ type monitorURLTestGroup struct {
+-func (g *monitorURLTestGroup) Now() string   { panic("probe attribution cannot read current selection") }
+-func (g *monitorURLTestGroup) All() []string { return []string{"a", "b"} }
++var _ adapter.OutboundGroup = (*monitorURLTestGroup)(nil)
++
++func (*monitorURLTestGroup) Selected(string) adapter.Outbound {
++	panic("meter must use connection evidence, not current group selection")
++}
++func (*monitorURLTestGroup) AttachConnection(io.Closer) func() { panic("not a routing fixture") }
++func (g *monitorURLTestGroup) All() []string                   { return []string{"a", "b"} }

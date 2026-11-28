@@ -1,35 +1,6 @@
---- a/cmd/sing-box/cmd_monitor_stats.go
-+++ b/cmd/sing-box/cmd_monitor_stats.go
-@@ -45 +45,2 @@
--		Listen string `json:"listen"`
-+		Listen         string   `json:"listen"`
-+		MonitorMembers []string `json:"monitor_members,omitempty"`
-@@ -59,0 +61 @@
-+	available := make(map[string]string)
-@@ -64,0 +67,3 @@
-+			if outbound.Tag != "" {
-+				available[outbound.Tag] = outbound.Type
-+			}
-@@ -72,0 +78,16 @@
-+	members := make(map[string]bool)
-+	for _, tag := range endpoint.MonitorMembers {
-+		if tag == "" || strings.Contains(tag, ">>>") || members[tag] {
-+			return nil, fmt.Errorf("Monitor member tags must be unique valid statistics tags")
-+		}
-+		switch available[tag] {
-+		case "socks", "http", "shadowsocks", "vmess", "vless", "trojan", "anytls", "hysteria2", "tuic":
-+		default:
-+			return nil, fmt.Errorf("Monitor member tag does not identify a supported proxy outbound")
-+		}
-+		members[tag] = true
-+	}
-+	stats := map[string]any{"enabled": true, "outbounds": []string{"proxy"}}
-+	if len(endpoint.MonitorMembers) > 0 {
-+		stats["monitor_members"] = endpoint.MonitorMembers
-+	}
-@@ -74 +95 @@
--		"listen": endpoint.Listen, "stats": map[string]any{"enabled": true, "outbounds": []string{"proxy"}},
-+		"listen": endpoint.Listen, "stats": stats,
+diff --git a/cmd/sing-box/cmd_monitor_sidecar_test.go b/cmd/sing-box/cmd_monitor_sidecar_test.go
+new file mode 100644
+index 0000000..8b5f325
 --- /dev/null
 +++ b/cmd/sing-box/cmd_monitor_sidecar_test.go
 @@ -0,0 +1,61 @@
@@ -94,3 +65,37 @@
 +		t.Fatal("listen-only sidecar must not enable member collection", err)
 +	}
 +}
+diff --git a/cmd/sing-box/cmd_monitor_stats.go b/cmd/sing-box/cmd_monitor_stats.go
+index 2935e8f..edb7ab5 100644
+--- a/cmd/sing-box/cmd_monitor_stats.go
++++ b/cmd/sing-box/cmd_monitor_stats.go
+@@ -45 +45,2 @@ func readMonitorStatsAt(path string, entries []*OptionsEntry) (*OptionsEntry, er
+-		Listen string `json:"listen"`
++		Listen         string   `json:"listen"`
++		MonitorMembers []string `json:"monitor_members,omitempty"`
+@@ -59,0 +61 @@ func readMonitorStatsAt(path string, entries []*OptionsEntry) (*OptionsEntry, er
++	available := make(map[string]string)
+@@ -64,0 +67,3 @@ func readMonitorStatsAt(path string, entries []*OptionsEntry) (*OptionsEntry, er
++			if outbound.Tag != "" {
++				available[outbound.Tag] = outbound.Type
++			}
+@@ -72,0 +78,16 @@ func readMonitorStatsAt(path string, entries []*OptionsEntry) (*OptionsEntry, er
++	members := make(map[string]bool)
++	for _, tag := range endpoint.MonitorMembers {
++		if tag == "" || strings.Contains(tag, ">>>") || members[tag] {
++			return nil, fmt.Errorf("Monitor member tags must be unique valid statistics tags")
++		}
++		switch available[tag] {
++		case "socks", "http", "shadowsocks", "vmess", "vless", "trojan", "anytls", "hysteria2", "tuic":
++		default:
++			return nil, fmt.Errorf("Monitor member tag does not identify a supported proxy outbound")
++		}
++		members[tag] = true
++	}
++	stats := map[string]any{"enabled": true, "outbounds": []string{"proxy"}}
++	if len(endpoint.MonitorMembers) > 0 {
++		stats["monitor_members"] = endpoint.MonitorMembers
++	}
+@@ -74 +95 @@ func readMonitorStatsAt(path string, entries []*OptionsEntry) (*OptionsEntry, er
+-		"listen": endpoint.Listen, "stats": map[string]any{"enabled": true, "outbounds": []string{"proxy"}},
++		"listen": endpoint.Listen, "stats": stats,
