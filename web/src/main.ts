@@ -677,10 +677,25 @@ function hideGapDetails(): void {
   show('gap-details', false);
   renderGapDetails();
 }
-function renderHistory(history: HistoryResult): void {
+function overviewData({ records: _records, ...overview }: HistoryResult): string {
+  return JSON.stringify(overview);
+}
+
+function renderHistory(history: HistoryResult, sameQuery = false): void {
   motion.cancel();
+  // Always use the fresh API result. A changed gap, rate, node or series
+  // invalidates the overview even when the byte totals stay unchanged.
+  const previous = sameQuery ? latestHistory : null;
   latestHistory = history;
   latestProvider = null;
+  if (!previous || overviewData(previous) !== overviewData(history)) renderLocalOverview(history);
+  if (!previous || JSON.stringify(previous.records) !== JSON.stringify(history.records)) renderLocalRecords(history);
+  pagination(history.recordCount, true);
+  detailPopover.finishRender();
+  el('summary').setAttribute('aria-busy', 'false');
+}
+
+function renderLocalOverview(history: HistoryResult): void {
   statisticLabels();
   const attribution = el('attribution-note');
   attribution.textContent = probeView()
@@ -735,9 +750,14 @@ function renderHistory(history: HistoryResult): void {
   put('node-count', String(nodes.length));
   renderRanking(nodes.map(node => ({ key: node.key, name: node.name, groups: node.display?.groups, total: bytes(node.upload) + bytes(node.download),
     upload: bytes(node.upload), download: bytes(node.download), recovered: bytes(node.recoveredUpload ?? '0') + bytes(node.recoveredDownload ?? '0') })));
-  const records = el('records'); detailPopover.beforeReplace(records); records.replaceChildren();
+}
+
+function renderLocalRecords(history: HistoryResult): void {
+  const records = el('records');
+  detailPopover.beforeReplace(records);
+  const body = document.createDocumentFragment();
   const labels: Record<string, string> = { exact: '已记录', normal: '已记录', measured: '已记录', approximate: '分时近似', 'recovered-contained': '恢复量 · 已计入', 'recovered-partial': '部分重叠 · 未计入', 'recovered-unallocated': '恢复未分时', estimated: '分时近似', interpolated: '分时近似', apportioned: '分时近似', unallocated: '恢复未分时', recovered_unallocated: '恢复未分时', unknown: '未归属', gap: '采集缺口', synthetic: '合成演示' };
-  if (!history.records.length) { const row = element('tr'), cell = element('td', undefined, 'empty-state'); cell.append(element('p', '这个区间没有非零采集明细。零字节记录已隐藏，采集缺口仍单独显示。')); cell.colSpan = 9; row.append(cell); records.append(row); }
+  if (!history.records.length) { const row = element('tr'), cell = element('td', undefined, 'empty-state'); cell.append(element('p', '这个区间没有非零采集明细。零字节记录已隐藏，采集缺口仍单独显示。')); cell.colSpan = 9; row.append(cell); body.append(row); }
   for (const record of history.records) {
     const row = element('tr');
     const time = element('td', timestamp(record.start, settings.timeZoneId)); time.title = `${record.start} → ${record.end}`;
@@ -760,11 +780,9 @@ function renderHistory(history: HistoryResult): void {
       recordTrafficCell(record.display.estimatedBilledBytes, true);
     row.append(time, name, element('td', '无'), upload, download,
       recordTrafficCell((bytes(record.upload) + bytes(record.download)).toString()), multiplier,
-      estimated, qualityCell); records.append(row);
+      estimated, qualityCell); body.append(row);
   }
-  pagination(history.recordCount, true);
-  detailPopover.finishRender();
-  el('summary').setAttribute('aria-busy', 'false');
+  records.replaceChildren(body);
 }
 function pagination(count: number, nonZeroRecords = false): void {
   const pages = Math.max(1, Math.ceil(count / pageSize));
@@ -1199,12 +1217,20 @@ async function refresh(force = false, auxiliary = false): Promise<void> {
     }
     const history = await api<HistoryResult | ProviderHistory>(`${statisticsSource ? '/api/provider/history' : '/api/history'}?${query(false, !statisticsSource)}`, { signal: controller.signal });
     if (controller.signal.aborted || refreshController !== controller) return;
+    // Retention can remove the entire page between requests. Re-read the
+    // first page once, retaining the interval and filters.
+    if (!statisticsSource && page > 0 && page * pageSize >= history.recordCount) {
+      page = 0;
+      return refresh(true);
+    }
     const local = history as HistoryResult;
     const initialEmpty = !statisticsSource && initialHistoryPending && history.recordCount === 0 &&
       !history.series.length && !history.nodes.length && local.upload === '0' && local.download === '0' &&
       local.unallocatedUpload === '0' && local.unallocatedDownload === '0';
-    trendDataContext = trendContext();
-    if (statisticsSource) renderProviderHistory(history as ProviderHistory); else renderHistory(history as HistoryResult);
+    const context = trendContext();
+    const sameQuery = context === trendDataContext;
+    trendDataContext = context;
+    if (statisticsSource) renderProviderHistory(history as ProviderHistory); else renderHistory(local, sameQuery);
     show('global-error', false);
     if (!statisticsSource && !initialEmpty) initialHistoryPending = false;
     if (!initialEmpty) historyRetryCount = 0;

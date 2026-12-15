@@ -2018,3 +2018,51 @@ test('retention is lazy, previews without deleting, and invalidates confirmation
   assert.deepEqual(writes()[0].body, { policy: { ...policy, enabled: true, keepDays: 30 },
     confirm: true, revision: 'demo', timeZoneId: 'UTC' });
 });
+
+test('paging reuses unchanged overview DOM and refresh checks new details and gaps independently', async t => {
+  let gap = false;
+  const { w, calls, get } = await fixture(t, {
+    '/api/history': url => Response.json({
+      ...history, records: [{ ...history.records[0], nodeName: url.searchParams.get('page') === '1' ? 'Synthetic next' : 'Synthetic first' }],
+      gapCount: gap ? 1 : 0,
+      gaps: gap ? [{ start: '2026-10-09T10:00:00Z', end: '2026-10-09T10:01:00Z', reason: 'long_interval', isOpen: false }] : []
+    })
+  });
+  const chart = get('chart').firstElementChild, ranking = get('ranking').firstElementChild;
+  assert.ok(chart && ranking);
+  get('next-page').click();
+  await until(() => get('records').textContent.includes('Synthetic next'));
+  assert.equal(get('chart').firstElementChild, chart);
+  assert.equal(get('ranking').firstElementChild, ranking);
+  const row = get('records').firstElementChild;
+  const reads = () => calls.filter(c => c.path === '/api/history').length;
+  const before = reads();
+  get('refresh-note').click();
+  await until(() => reads() === before + 1 && !get('refresh-note').disabled);
+  assert.equal(get('records').firstElementChild, row);
+  gap = true;
+  get('refresh-note').click();
+  await until(() => !get('gap-details').hidden && !get('refresh-note').disabled);
+  assert.match(get('gap-summary').textContent, /1 段/);
+  assert.equal(get('records').firstElementChild, row);
+  w.document.querySelector('[data-period=week]').click();
+  await until(() => get('chart').firstElementChild !== chart && !get('refresh-note').disabled);
+  assert.match(get('records').textContent, /Synthetic first/);
+});
+
+test('an expired last page reloads page one without changing the history range', async t => {
+  let pruned = false;
+  const { calls, get } = await fixture(t, {
+    '/api/history': url => Response.json(pruned ? { ...history, recordCount: 1,
+      records: url.searchParams.get('page') === '0' ? [{ ...history.records[0], nodeName: 'Synthetic retained' }] : [] } : history)
+  });
+  get('next-page').click();
+  await until(() => get('page-label').textContent.includes('2 / 2') && !get('refresh-note').disabled);
+  pruned = true;
+  get('refresh-note').click();
+  await until(() => get('records').textContent.includes('Synthetic retained') && !get('refresh-note').disabled);
+  assert.match(get('page-label').textContent, /1 \/ 1/);
+  const queries = calls.filter(c => c.path === '/api/history').map(c => c.query);
+  assert.deepEqual(queries.map(q => q.get('page')), ['0', '1', '1', '0']);
+  assert.equal(new Set(queries.map(q => q.get('start'))).size, 1);
+});

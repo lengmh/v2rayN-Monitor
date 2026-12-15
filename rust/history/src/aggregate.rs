@@ -2,7 +2,7 @@ use crate::{
     Query, Scope,
     calendar::{iso, ticks},
     display::{Display, Snapshot},
-    summary::{Amount, Piece, Rank},
+    summary::{Amount, Piece, Rank, day_start},
 };
 use anyhow::{Result, ensure};
 use chrono_tz::Tz;
@@ -90,6 +90,12 @@ struct ValueSlice<'a> {
     estimate: Option<BigUint>,
 }
 
+enum Details {
+    Raw,
+    Count(BTreeMap<i64, u64>),
+    Page { skip: u64 },
+}
+
 pub(crate) struct Aggregate<'a> {
     query: &'a Query,
     pub start: i64,
@@ -105,6 +111,7 @@ pub(crate) struct Aggregate<'a> {
     pub earliest: Option<i64>,
     last_label: Option<(i64, String)>,
     count: u64,
+    details: Details,
     records: Vec<(Rank, Value)>,
 }
 
@@ -130,8 +137,46 @@ impl<'a> Aggregate<'a> {
             earliest: None,
             last_label: None,
             count: 0,
+            details: Details::Raw,
             records: Vec::new(),
         })
+    }
+
+    pub fn count_days(&mut self) {
+        self.details = Details::Count(BTreeMap::new());
+    }
+
+    // Days are ordered by the start of a record (including partial recoveries).
+    // Resolve the offset before reading any minute rows from summarized days.
+    pub fn detail_days(&mut self) -> Vec<i64> {
+        let mut skip = u64::from(self.query.page) * u64::from(self.query.page_size);
+        let mut needed = u64::from(self.query.page_size);
+        let mut days = Vec::new();
+        let mut within_first = 0;
+        if let Details::Count(counts) = &self.details {
+            for (&day, &count) in counts.iter().rev() {
+                if skip >= count {
+                    skip -= count;
+                    continue;
+                }
+                if days.is_empty() {
+                    within_first = skip;
+                }
+                days.push(day);
+                needed = needed.saturating_sub(count - skip);
+                skip = 0;
+                if needed == 0 {
+                    break;
+                }
+            }
+            self.details = Details::Page { skip: within_first };
+        }
+        days
+    }
+
+    pub fn page_complete(&self) -> bool {
+        matches!(self.details, Details::Page { .. })
+            && self.records.len() == self.query.page_size as usize
     }
 
     pub fn named_probe(&self) -> bool {
@@ -163,6 +208,9 @@ impl<'a> Aggregate<'a> {
     pub fn merge(&mut self, piece: Piece, scopes: &'a HashMap<i64, Scope>) -> Result<()> {
         self.overall.merge(&piece.amount);
         self.count += piece.count;
+        if let Details::Count(counts) = &mut self.details {
+            *counts.entry(piece.day).or_default() += piece.count;
+        }
         if !piece.scopes.is_empty() {
             let label = self.query.bucket.label(self.zone, piece.at)?;
             let (first, stats) = self
@@ -217,16 +265,31 @@ impl<'a> Aggregate<'a> {
             estimate: snapshot.estimate(bytes.size()),
         };
         if !q.non_zero_records || bytes.size() != 0 {
-            if self.count >= u64::from(q.page) * u64::from(q.page_size)
-                && self.records.len() < q.page_size as usize
-            {
+            let emit = match &mut self.details {
+                Details::Raw => self.count >= u64::from(q.page) * u64::from(q.page_size),
+                Details::Count(counts) => {
+                    *counts.entry(day_start(r.start)).or_default() += 1;
+                    false
+                }
+                Details::Page { skip } => {
+                    let emit = *skip == 0;
+                    *skip = skip.saturating_sub(1);
+                    emit
+                }
+            };
+            if emit && self.records.len() < q.page_size as usize {
                 let mut display = Display::default();
                 display.add(snapshot, bytes.size(), value.estimate.as_ref());
                 self.records.push((rank,json!({"Basis":r.scope.basis,"ScopeId":r.scope.id,"Name":name,
                     "Start":iso(r.start)?, "End":iso(r.end)?, "Upload":bytes.up.to_string(),"Download":bytes.down.to_string(),
                     "Quality":r.quality,"PartialCoverage":r.partial_coverage,"Display":display.output(r.scope.merge.as_deref())})));
             }
-            self.count += 1;
+            if !matches!(self.details, Details::Page { .. }) {
+                self.count += 1;
+            }
+        }
+        if matches!(self.details, Details::Page { .. }) {
+            return Ok(());
         }
         if r.recovery && (r.start < self.start || r.end > self.end) {
             self.partial.add(bytes);

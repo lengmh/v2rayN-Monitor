@@ -784,9 +784,11 @@ test('group outlines preserve text alignment and share legends keep percentages 
   }
 });
 test('traffic details remain open across polling and support keyboard dismissal', async ({ page }) => {
+  // Exercise real replacements as well as the unchanged-DOM fast path.
+  let recovered = '123456789';
   const calls = await mock(page, {
     '/api/history': route => route.fulfill(json({ ...history,
-      nodes: history.nodes.map((n, i) => ({ ...n, recoveredUpload: i === 0 ? '123456789' : '0', recoveredDownload: '0' })) }))
+      nodes: history.nodes.map((n, i) => ({ ...n, recoveredUpload: i === 0 ? recovered : '0', recoveredDownload: '0' })) }))
   }, true);
   const value = page.locator('.rank-value').first(), popup = page.locator('#detail-popover');
   await value.focus();
@@ -797,6 +799,14 @@ test('traffic details remain open across polling and support keyboard dismissal'
   await value.focus();
   await expect(popup).toBeVisible();
   const previousValue = await value.elementHandle();
+  const reads = calls.filter(c => c.path === '/api/history').length;
+  await page.clock.fastForward(30000);
+  await expect.poll(() => calls.filter(c => c.path === '/api/history').length).toBeGreaterThan(reads);
+  await expect(page.locator('#refresh-note')).toBeEnabled();
+  expect(await previousValue.evaluate(node => node.isConnected)).toBe(true);
+  await expect(value).toBeFocused();
+  await expect(popup).toBeVisible();
+  recovered = '123456790';
   const before = calls.filter(c => c.path === '/api/history').length;
   await page.clock.fastForward(30000);
   await expect.poll(() => calls.filter(c => c.path === '/api/history').length, { timeout: 8000 }).toBeGreaterThan(before);
@@ -863,13 +873,14 @@ test.describe('touch traffic details', () => {
 test('issue23 captured rates, group names and exact copy work across business and probe views', async ({ page }) => {
   const display = { originalName: 'Synthetic original 0.5x', groups: ['US-0.5x'], mergeKey: null, rate: '0.5', rateStatus: 'known',
     estimatedBilledBytes: '8053063680', estimateCoveredBytes: '16106127360', estimateUnknownBytes: '0' };
+  let secondGroup = 'Synthetic second snapshot';
   const calls = await mock(page, {
     '/api/status': route => route.fulfill(json({ state: 'collecting', message: 'Synthetic', currentNode: 'Synthetic', lastSample: null,
       uploadPerSecond: null, downloadPerSecond: null, demo: false, probes: { historyEnabled: true, state: 'available', message: 'Synthetic' } })),
     '/api/history': (route, request, url) => route.fulfill(json({ ...history, basis: url.searchParams.get('basis') ?? 'local_proxy',
       displayMetadataEnabled: true, display, nodes: [{ ...history.nodes[0], display }], records: [
         { ...history.records[0], display },
-        { ...history.records[0], display: { ...display, groups: ['Synthetic second snapshot'] } }] }))
+        { ...history.records[0], display: { ...display, groups: [secondGroup] } }] }))
   }, true);
   await expect(page.locator('#billing-value')).toHaveText('8.053 GB');
   const groupedName = page.locator('#records .node-cell .has-groups').first();
@@ -881,6 +892,7 @@ test('issue23 captured rates, group names and exact copy work across business an
   await groupedName.press('Escape');
   await groupedName.click();
   const previousGroup = await groupedName.elementHandle();
+  secondGroup = 'Synthetic updated snapshot';
   const before = calls.filter(c => c.path === '/api/history').length;
   await page.clock.fastForward(30000);
   await expect.poll(() => calls.filter(c => c.path === '/api/history').length, { timeout: 8000 }).toBeGreaterThan(before);

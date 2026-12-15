@@ -40,6 +40,7 @@ struct Scope {
     fallback: Snapshot,
 }
 
+#[derive(Clone, Copy)]
 enum Layout {
     None,
     Inline,
@@ -120,16 +121,22 @@ impl Reader {
             summary::Plan::default()
         };
         let hits = plan.pieces.len();
+        if hits > 0 && q.page > 0 {
+            agg.count_days();
+        }
         project(
             &tx,
             &scopes,
             &ids,
             layout,
             &mut agg,
-            plan.windows.as_deref(),
+            plan.windows.as_deref().map_or(Scan::Full, Scan::Uncovered),
         )?;
         for piece in plan.pieces {
             agg.merge(piece, &scopes)?;
+        }
+        for day in agg.detail_days() {
+            project(&tx, &scopes, &ids, layout, &mut agg, Scan::Detail(day))?;
         }
         let gaps = read_gaps(&tx, &ids, &agg, q.scope_name.is_some())?;
         let earliest = if agg.named_probe() {
@@ -213,6 +220,12 @@ fn read_gaps(
     Ok(result)
 }
 
+enum Scan<'a> {
+    Full,
+    Uncovered(&'a str),
+    Detail(i64),
+}
+
 // LEFT JOIN retains minutes with no evidence. One source row may expand to
 // several display parts. Keep only that row's unassigned remainder in memory.
 fn project<'a>(
@@ -221,7 +234,7 @@ fn project<'a>(
     ids: &str,
     layout: Layout,
     agg: &mut Aggregate<'a>,
-    windows: Option<&str>,
+    scan: Scan<'_>,
 ) -> Result<()> {
     let (fields, join, order) = if !matches!(layout, Layout::None) {
         let snapshot = if matches!(layout, Layout::Dictionary) {
@@ -241,21 +254,28 @@ fn project<'a>(
     };
     // Drive one index range seek per contiguous uncovered interval. Keep
     // recovery intervals outside this join: they may cross any number of days.
-    let minutes = if windows.is_some() {
+    let minutes = if matches!(scan, Scan::Uncovered(_)) {
         "json_each(?6) w CROSS JOIN scope_minutes
          WHERE start_ticks>=json_extract(w.value,'$[0]') AND start_ticks<json_extract(w.value,'$[1]')"
     } else {
         "scope_minutes WHERE start_ticks>=?4 AND start_ticks<?5"
     };
+    // Keep ?1 / ?2 fixed for recovery quality. The day bound is on the
+    // ordering key and must not turn a cross-day recovery into a partial one.
+    let detail = if matches!(scan, Scan::Detail(_)) {
+        " AND start_ticks>=?6 AND start_ticks<?7"
+    } else {
+        ""
+    };
     let sql = format!(
         "WITH traffic AS (
         SELECT start_ticks,start_ticks+{minute} end_ticks,scope_id,upload,download,0 kind,0 row_id,
             CASE WHEN synthetic=1 THEN 'synthetic' WHEN approximate=1 THEN 'approximate' ELSE 'measured' END quality
-        FROM {minutes} AND scope_id IN (SELECT value FROM json_each(?3))
+        FROM {minutes}{detail} AND scope_id IN (SELECT value FROM json_each(?3))
         UNION ALL
         SELECT start_ticks,end_ticks,scope_id,upload,download,1,id,
             CASE WHEN start_ticks>=?1 AND end_ticks<=?2 THEN 'recovered-contained' ELSE 'recovered-partial' END
-        FROM scope_unallocated WHERE start_ticks<?5 AND end_ticks>?4 AND scope_id IN (SELECT value FROM json_each(?3))
+        FROM scope_unallocated WHERE start_ticks<?5 AND end_ticks>?4{detail} AND scope_id IN (SELECT value FROM json_each(?3))
     ), coverage AS MATERIALIZED (
         SELECT scope_id,start_ticks,end_ticks FROM scope_gaps WHERE reason='uncollected_outbounds'
     )
@@ -274,9 +294,18 @@ fn project<'a>(
     } else {
         (agg.start, agg.end)
     };
-    let mut rows = match windows {
-        Some(w) => statement.query(params![agg.start, agg.end, ids, lo, hi, w])?,
-        None => statement.query(params![agg.start, agg.end, ids, lo, hi])?,
+    let mut rows = match scan {
+        Scan::Uncovered(w) => statement.query(params![agg.start, agg.end, ids, lo, hi, w])?,
+        Scan::Detail(day) => statement.query(params![
+            agg.start,
+            agg.end,
+            ids,
+            lo,
+            hi,
+            day,
+            day + summary::DAY
+        ])?,
+        Scan::Full => statement.query(params![agg.start, agg.end, ids, lo, hi])?,
     };
     let mut pending: Option<Pending> = None;
     let mut snapshots = HashMap::<String, Snapshot>::new();
@@ -290,6 +319,9 @@ fn project<'a>(
         if pending.as_ref().is_none_or(|p| p.key != key) {
             if let Some(previous) = pending.take() {
                 previous.finish(agg)?;
+                if agg.page_complete() {
+                    return Ok(());
+                }
             }
             let record = Record {
                 scope: scopes.get(&key.1).context("missing scope")?,

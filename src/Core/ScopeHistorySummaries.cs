@@ -77,7 +77,7 @@ public sealed partial class ScopeLedger
             public readonly Amount Total = new(), Recovered = new();
             public readonly TrafficDisplayStore.Summary Display = new();
         }
-        private sealed class Aggregate(ScopeQuery query)
+        private sealed class Aggregate(ScopeQuery query, Dictionary<long, long>? counts = null)
         {
             public readonly Amount Total = new(), Recovered = new(), Partial = new(), Unbucketed = new();
             public readonly TrafficDisplayStore.Summary Display = new();
@@ -120,7 +120,8 @@ public sealed partial class ScopeLedger
                 {
                     var bucket = Bucket(piece.At); bucket.Total.Add(piece.Up, piece.Down); bucket.Display.Merge(piece.Display);
                 }
-                Details.AddRange(piece.Details);
+                if (counts is null) Details.AddRange(piece.Details);
+                else counts[piece.Day] = counts.GetValueOrDefault(piece.Day) + piece.Count;
             }
             public void Add(Raw raw, ScopeProjection projection, TrafficDisplayStore.ValueSlice value, int part)
             {
@@ -131,10 +132,13 @@ public sealed partial class ScopeLedger
                 if (up != 0 || down != 0)
                 {
                     Count++;
-                    // Bound raw-tail detail retention too, rather than allocating all returned rows.
-                    if (Details.Count < 50)
-                        Details.Add(new(rank, new(projection.Basis, r.ScopeId, name, Iso(r.Start), Iso(r.End),
-                            Text(up), Text(down), r.Quality, r.PartialCoverage) { Display = value.Display.Result() }));
+                    if (counts is not null)
+                    {
+                        // Partial recoveries sort by actual start, even before the query.
+                        var day = DayStart(r.Start);
+                        counts[day] = counts.GetValueOrDefault(day) + 1;
+                    }
+                    else if (Details.Count < 50) Details.Add(ToDetail(rank, r, projection, value));
                 }
                 var recovery = r.Kind == 1;
                 if (recovery && (r.Start < query.Start.UtcTicks || r.End > query.End.UtcTicks)) { Partial.Add(up, down); return; }
@@ -252,7 +256,7 @@ public sealed partial class ScopeLedger
         private static bool Eligible(ScopeQuery q)
         {
             if (q.Basis != "local_proxy" || q.TimeZoneId != Zone.Id || q.ScopeId is not null || q.ScopeIds is not null ||
-                q.ScopeName is not null || !q.NonZeroRecords || q.Page != 0 || q.PageSize is < 1 or > 50 || q.Start.Year is < 1992 or >= 9999 || q.End <= q.Start) return false;
+                q.ScopeName is not null || !q.NonZeroRecords || q.Page < 0 || q.PageSize is < 1 or > 50 || q.Start.Year is < 1992 or >= 9999 || q.End <= q.Start) return false;
             var start = TimeZoneInfo.ConvertTime(q.Start, Zone).DateTime;
             var end = TimeZoneInfo.ConvertTime(q.End, Zone).DateTime;
             if (start.TimeOfDay != TimeSpan.Zero || start.Day != 1) return false;
@@ -264,26 +268,44 @@ public sealed partial class ScopeLedger
         private static Piece? Valid(Entry entry)
         {
             if (entry.Rule != Rule || entry.StoredRevision != entry.Revision || entry.Payload is null || entry.Hash != Hash(entry.Payload)) return null;
-            try { var piece = JsonSerializer.Deserialize<Piece>(entry.Payload); return piece?.Day == entry.Day ? piece : null; }
+            try
+            {
+                var piece = JsonSerializer.Deserialize<Piece>(entry.Payload);
+                return piece?.Day == entry.Day && piece.Count >= 0 && piece.Details?.LongLength == Math.Min(piece.Count, 50)
+                    ? piece : null;
+            }
             catch (JsonException) { return null; }
         }
         private static List<Entry> Entries(SqliteConnection db, SqliteTransaction tx, long start, long end, CancellationToken cancellationToken)
         {
+            // A missing revision row is not evidence of an empty date. A bounded
+            // calendar (one year at most) lets SQLite seek only absent days.
             using var c = Cmd(db, tx, """
-                SELECT d.day,d.revision,c.revision,c.rule,c.payload,c.sha256 FROM history_summary_days d
-                LEFT JOIN history_summary_cache c ON c.day=d.day WHERE d.day >= $start AND d.day < $end ORDER BY d.day DESC;
-                """, ("$start", start), ("$end", end));
+                WITH RECURSIVE dates(day) AS (
+                    SELECT $start UNION ALL SELECT day+$step FROM dates WHERE day+$step<$end
+                )
+                SELECT dates.day,coalesce(d.revision,0),c.revision,c.rule,c.payload,c.sha256
+                FROM dates LEFT JOIN history_summary_days d ON d.day=dates.day
+                LEFT JOIN history_summary_cache c ON c.day=d.day
+                WHERE d.day IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM scope_minutes WHERE start_ticks>=dates.day AND start_ticks<dates.day+$step
+                ) ORDER BY dates.day DESC;
+                """, ("$start", start), ("$end", end), ("$step", Day));
             using var r = c.ExecuteReader(); var rows = new List<Entry>();
             while (r.Read()) { cancellationToken.ThrowIfCancellationRequested(); rows.Add(new(r.GetInt64(0), r.GetInt64(1), r.IsDBNull(2) ? null : r.GetInt64(2),
                 r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5))); }
             return rows;
         }
-        private static Chunk Read(SqliteConnection db, SqliteTransaction tx, ScopeQuery query, int kind, ref long traffic, ref long displayRows, CancellationToken cancellationToken)
+        private static Chunk Read(SqliteConnection db, SqliteTransaction tx, ScopeQuery query, int? kind,
+            ref long traffic, ref long displayRows, CancellationToken cancellationToken, long? detailDay = null)
         {
             var directory = new Dictionary<long, StoredScope>(); var rows = new List<Raw>();
-            using (var cmd = Cmd(db, tx, "SELECT * FROM (" + RecordsSql + ") WHERE kind=$kind ORDER BY start_ticks DESC,scope_id,kind,row_id;",
+            // Keep the original query endpoints for recovered-contained vs recovered-partial.
+            // Only the row ordering key is restricted to a detail day.
+            var filter = detailDay.HasValue ? "start_ticks>=$lo AND start_ticks<$hi" : "kind=$kind";
+            using (var cmd = Cmd(db, tx, "SELECT * FROM (" + RecordsSql + ") WHERE " + filter + " ORDER BY start_ticks DESC,scope_id,kind,row_id;",
                 ("$basis", "local_proxy"), ("$id", null), ("$ids", null), ("$name", null),
-                ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks), ("$kind", kind)))
+                ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks), ("$kind", kind), ("$lo", detailDay), ("$hi", detailDay + Day)))
             using (var reader = cmd.ExecuteReader())
                 while (reader.Read()) { cancellationToken.ThrowIfCancellationRequested(); rows.Add(new(ReadStoredTraffic(reader, directory), reader.GetInt64(8))); traffic++; }
             var metadata = new List<TrafficDisplayStore.StoredPart>();
@@ -294,10 +316,11 @@ public sealed partial class ScopeLedger
                 // can begin before the window. Keep those overlaps and the original part order.
                 using var cmd = Cmd(db, tx, $"""
                     SELECT entity_key,kind,start_ticks,end_ticks,{TrafficDisplayStore.SnapshotSql(TrafficDisplayStore.HasPool(db, tx))},upload,download FROM ui_display_records
-                    WHERE entity_key IN (SELECT value FROM json_each($entities)) AND kind=$kind
+                    WHERE entity_key IN (SELECT value FROM json_each($entities)) AND kind IN ($kind,$other)
                         AND start_ticks>=$lower AND start_ticks<$end AND end_ticks>$start ORDER BY rowid;
-                    """, ("$entities", entities), ("$kind", kind), ("$lower", kind == 0 ? query.Start.UtcTicks : long.MinValue),
-                    ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks));
+                    """, ("$entities", entities), ("$kind", kind ?? 0), ("$other", kind ?? 1),
+                    ("$lower", detailDay ?? (kind == 0 ? query.Start.UtcTicks : long.MinValue)),
+                    ("$start", query.Start.UtcTicks), ("$end", detailDay + Day ?? query.End.UtcTicks));
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                 {
@@ -308,7 +331,11 @@ public sealed partial class ScopeLedger
             }
             return new(rows, directory, metadata);
         }
-        private static void ProjectInto(Aggregate aggregate, Chunk chunk, CancellationToken cancellationToken)
+        private static Detail ToDetail(Rank rank, StoredTraffic r, ScopeProjection scope, TrafficDisplayStore.ValueSlice value) =>
+            new(rank, new(scope.Basis, r.ScopeId, value.Display.OriginalName ?? scope.Name, Iso(r.Start), Iso(r.End),
+                Text(value.Upload), Text(value.Download), r.Quality, r.PartialCoverage) { Display = value.Display.Result() });
+
+        private static void ProjectInto(Aggregate aggregate, Chunk chunk, CancellationToken cancellationToken, long? skip = null, int take = 0)
         {
             var metadata = TrafficDisplayStore.Parse(chunk.Metadata, cancellationToken);
             var projections = new Dictionary<long, ScopeProjection>(); var rates = new Dictionary<string, BigInteger>(StringComparer.Ordinal);
@@ -316,7 +343,16 @@ public sealed partial class ScopeLedger
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var scope = Projection(row.Traffic.ScopeId, chunk.Directory, projections); var part = 0;
-                foreach (var value in Project(row.Traffic, scope, metadata, rates)) aggregate.Add(row, scope, value, part++);
+                foreach (var value in Project(row.Traffic, scope, metadata, rates))
+                {
+                    var index = part++;
+                    if (skip is null) { aggregate.Add(row, scope, value, index); continue; }
+                    if (value.Upload == 0 && value.Download == 0) continue;
+                    if (skip > 0) { skip--; continue; }
+                    var r = row.Traffic;
+                    aggregate.Details.Add(ToDetail(new(r.Start, r.ScopeId, r.Kind, row.Row, index), r, scope, value));
+                    if (--take == 0) return;
+                }
             }
         }
         private static List<ScopeGap> ReadGaps(SqliteConnection db, SqliteTransaction tx, ScopeQuery query, CancellationToken cancellationToken)
@@ -342,7 +378,10 @@ public sealed partial class ScopeLedger
             var clock = Stopwatch.StartNew();
             long traffic = 0, displayRows = 0; var hits = 0; var rawDays = 0;
             var pieces = new List<Piece>(); var chunks = new List<Chunk>(); List<ScopeGap> gaps = [];
-            var today = DayStart(time.GetUtcNow().UtcTicks); var allRaw = false;
+            var today = DayStart(time.GetUtcNow().UtcTicks);
+            Dictionary<long, long>? counts = query.Page == 0 ? null : [];
+            var aggregate = new Aggregate(query, counts);
+            TimeSpan snapshot;
             try
             {
                 using var db = Open(false); using var tx = db.BeginTransaction(deferred: true);
@@ -353,36 +392,65 @@ public sealed partial class ScopeLedger
                     cancellationToken.ThrowIfCancellationRequested();
                     validated.Add((entry, entry.Day < today ? Valid(entry) : null));
                 }
-                var missing = validated.Where(x => x.Entry.Day < today && x.Piece is null).Select(x => x.Entry).ToArray();
-                if (missing.Length != 0) request = new(missing.Select(x => x.Day).ToArray(),
+                var missing = validated.Where(x => x.Entry.Revision > 0 && x.Entry.Day < today && x.Piece is null).Select(x => x.Entry).ToArray();
+                if (query.Page == 0 && missing.Length != 0) request = new(missing.Select(x => x.Day).ToArray(),
                     missing.Where(x => x.StoredRevision == x.Revision && x.Rule == Rule).Select(x => x.Day).ToArray());
-                allRaw = validated.All(x => x.Piece is null);
-                if (!allRaw)
+                // No usable materialization: execute the original Query exactly once.
+                if (validated.All(x => x.Piece is null)) return null;
+                foreach (var (entry, piece) in validated)
                 {
-                    foreach (var (entry, piece) in validated)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (piece is not null) { pieces.Add(piece); hits++; }
-                        else { chunks.Add(Read(db, tx, Daily(entry.Day), 0, ref traffic, ref displayRows, cancellationToken)); rawDays++; }
-                    }
-                    chunks.Add(Read(db, tx, query, 1, ref traffic, ref displayRows, cancellationToken));
-                    gaps = ReadGaps(db, tx, query, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (piece is not null) { pieces.Add(piece); hits++; }
+                    else { chunks.Add(Read(db, tx, Daily(entry.Day), 0, ref traffic, ref displayRows, cancellationToken)); rawDays++; }
                 }
-                tx.Commit();
+                chunks.Add(Read(db, tx, query, 1, ref traffic, ref displayRows, cancellationToken));
+                gaps = ReadGaps(db, tx, query, cancellationToken);
+                if (counts is null) tx.Commit();
+                snapshot = clock.Elapsed;
+                Combine(aggregate, query, counts, chunks, pieces, cancellationToken);
+                if (counts is not null)
+                {
+                    // Counts are expanded nonzero display parts, not SQLite row counts.
+                    // Keep this reader's snapshot until the last detail lookup finishes.
+                    var skip = (long)query.Page * query.PageSize;
+                    foreach (var (day, count) in counts.OrderByDescending(x => x.Key))
+                    {
+                        if (skip >= count) { skip -= count; continue; }
+                        var take = (int)Math.Min(count - skip, query.PageSize - aggregate.Details.Count);
+                        var piece = pieces.Find(x => x.Day == day);
+                        if (piece is not null && piece.Count == count && skip + take <= piece.Details.Length)
+                            aggregate.Details.AddRange(piece.Details.Skip((int)skip).Take(take));
+                        else
+                        {
+                            var started = clock.Elapsed;
+                            var detail = Read(db, tx, query, null, ref traffic, ref displayRows, cancellationToken, day);
+                            snapshot += clock.Elapsed - started;
+                            ProjectInto(aggregate, detail, cancellationToken, skip, take);
+                        }
+                        if (aggregate.Details.Count == query.PageSize) break;
+                        skip = 0;
+                    }
+                    tx.Commit();
+                }
             }
             catch (SqliteException)
             {
-                // Optional derived reads must not hide an otherwise readable raw ledger.
                 request = null; return null;
             }
-            // No usable materialization: let the caller execute the original Query exactly once.
-            if (allRaw) return null;
-            var snapshot = clock.Elapsed;
-            var aggregate = new Aggregate(query);
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = aggregate.Finish(gaps, true);
+            observer?.Invoke(new(TimeSpan.Zero, TimeSpan.Zero, clock.Elapsed - snapshot, clock.Elapsed, traffic, displayRows)
+            { HistoricalSummaryDays = hits, RawSummaryDays = rawDays, SnapshotRead = snapshot });
+            return response;
+        }
+
+        private static void Combine(Aggregate aggregate, ScopeQuery query, Dictionary<long, long>? counts,
+            List<Chunk> chunks, List<Piece> pieces, CancellationToken cancellationToken)
+        {
             foreach (var chunk in chunks)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var part = new Aggregate(query); ProjectInto(part, chunk, cancellationToken);
+                var part = new Aggregate(query, counts); ProjectInto(part, chunk, cancellationToken);
                 aggregate.Total.Add(part.Total.U, part.Total.D); aggregate.Recovered.Add(part.Recovered.U, part.Recovered.D);
                 aggregate.Partial.Add(part.Partial.U, part.Partial.D); aggregate.Unbucketed.Add(part.Unbucketed.U, part.Unbucketed.D);
                 aggregate.Display.Merge(part.Display.Save()); aggregate.Count += part.Count; aggregate.Details.AddRange(part.Details);
@@ -401,11 +469,6 @@ public sealed partial class ScopeLedger
                 }
             }
             foreach (var piece in pieces) { cancellationToken.ThrowIfCancellationRequested(); aggregate.Add(piece); }
-            cancellationToken.ThrowIfCancellationRequested();
-            var response = aggregate.Finish(gaps, true);
-            observer?.Invoke(new(TimeSpan.Zero, TimeSpan.Zero, clock.Elapsed - snapshot, clock.Elapsed, traffic, displayRows)
-            { HistoricalSummaryDays = hits, RawSummaryDays = rawDays, SnapshotRead = snapshot });
-            return response;
         }
         private static long DayStart(long ticks) => ((ticks + Offset) / Day) * Day - Offset;
         internal void Request(BuildRequest? request)

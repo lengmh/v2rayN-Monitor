@@ -106,8 +106,9 @@ public sealed class ApiTests : IAsyncLifetime
         {
             var scope = new V2rayNMonitor.Core.MeasurementScope("actual_member", "index_id", "synthetic-node",
                 "Synthetic API 1.25x", "synthetic-node", "synthetic-tag");
-            ledger.Accept(new("synthetic-api", "process", "generation", at, [new(scope, 0, 0)], []));
-            ledger.Accept(new("synthetic-api", "process", "generation", at.AddSeconds(1), [new(scope, 11, 23)], []));
+            for (var i = 0; i <= 52 * 6; i++)
+                ledger.Accept(new("synthetic-api", "process", "generation", at.AddSeconds(i * 10),
+                    [new(scope, i * 11, i * 23)], []));
         }
         V2rayNMonitor.Core.ScopeLedgerMigration.InitializeHistorySummaries(database, Path.Combine(data, "before-summaries.db"));
         server = await MonitorServer.StartAsync(data, Path.Combine(root, "web"), useProbeLedger: true);
@@ -115,6 +116,12 @@ public sealed class ApiTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/api/history")).StatusCode);
         await Login();
         const string query = "?start=2024-01-31T16:00:00Z&end=2024-02-29T16:00:00Z&timeZoneId=Asia%2FShanghai&bucket=day&nonZeroRecords=true&basis=local_proxy";
+        // Before the first overview read there are no summaries. Subsequent
+        // pages must match this raw oracle for both public representations.
+        const string second = query + "&page=1&pageSize=50";
+        var rawPage = await client.GetStringAsync("/api/history" + second);
+        var rawScopePage = await client.GetStringAsync("/api/scope-history" + second);
+        Assert.Equal(2, JsonSerializer.Deserialize<JsonElement>(rawPage).GetProperty("records").GetArrayLength());
         var before = await client.GetStringAsync("/api/history" + query);
         var extension = typeof(V2rayNMonitor.Core.ScopeLedger).GetField("historySummaries",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(server.Scopes)!;
@@ -122,6 +129,8 @@ public sealed class ApiTests : IAsyncLifetime
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(extension)!;
         await task.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Equal(before, await client.GetStringAsync("/api/history" + query));
+        Assert.Equal(rawPage, await client.GetStringAsync("/api/history" + second));
+        Assert.Equal(rawScopePage, await client.GetStringAsync("/api/scope-history" + second));
         var scopeBefore = await client.GetStringAsync("/api/scope-history" + query);
         Assert.Equal(scopeBefore, await client.GetStringAsync("/api/scope-history" + query));
         V2rayNMonitor.Core.ScopeQueryMetrics? metrics = null;

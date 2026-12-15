@@ -69,6 +69,7 @@ try
     Console.WriteLine($"PASS: {checks} full ScopeHistory comparisons, v2/v3 with and without display snapshots.");
     CheckSummaries(root.FullName, binary);
     CheckDictionary(root.FullName, binary);
+    CheckPages(root.FullName, binary);
     WriteReplay.Run(root.FullName, args.Length == 2 && args[1] == "--soak", (path, reference, query) =>
     {
         using var reader = StartReader(binary, path);
@@ -96,6 +97,8 @@ try
             BuildSummaries(reference, month, path, 31);
             Console.WriteLine("C# and Rust daily summaries (31 hits each):");
             Compare(reference, reader, month, 8, 31);
+            Compare(reference, reader, month with { Page = 1 }, 8, 31);
+            Compare(reference, reader, month with { Page = 1700 }, 8, 31);
             Finish(reader);
         }
         // Keep the tail unmaterialized while timing both readers. The C#
@@ -119,6 +122,7 @@ try
             });
             Console.WriteLine("C# and Rust mixed reads (30 hits, one raw day):");
             Compare(reference, reader, month, 8, 30);
+            Compare(reference, reader, month with { Page = 1 }, 8, 30);
             Finish(reader);
         }
         var copy = path + ".compact";
@@ -129,7 +133,8 @@ try
         using (var reader = StartReader(binary, copy))
         {
             Compare(reference, reader, month, 8, 30);
-            Compare(reference, reader, month with { Page = 1 }, 8);
+            Compare(reference, reader, month with { Page = 1 }, 8, 30);
+
             Finish(reader);
         }
     }
@@ -291,7 +296,7 @@ static void CheckDictionary(string directory, string binary)
     {
         foreach (var query in new[] { month, month with { Page = 1, PageSize = 2 }, month with { ScopeName = "Synthetic A 2x" } })
         {
-            Compare(reference, reader, query, 1, query == month ? 2 : 0);
+            Compare(reference, reader, query, 1, query.ScopeName is null ? 2 : 0);
             if (JsonSerializer.Serialize(reference.Query(query)) != JsonSerializer.Serialize(compact.Query(query)))
                 throw new Exception("Compact C# query mismatch");
         }
@@ -321,6 +326,72 @@ static void CheckDictionary(string directory, string binary)
     }
     Finish(restored);
     Console.WriteLine("PASS: v3 dictionary copies, writes, reverse conversion, cached and raw reads before and after retention.");
+}
+
+static void CheckPages(string directory, string binary)
+{
+    var path = Path.Combine(directory, "synthetic-pages.db");
+    var start = new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.FromHours(8));
+    var month = new ScopeQuery("local_proxy", start, start.AddMonths(1), "Asia/Shanghai", "day") { NonZeroRecords = true };
+    using (var ledger = ScopeLedger.CreateNew(path, true, true)) Seed(ledger, true, start.AddHours(6));
+    void Change(string sql)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = path, Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
+    }
+    var day = start.AddDays(10).UtcTicks;
+    // Dense and sparse dates, zero bytes, multiple parts and a recovery tied
+    // with a minute, and partial recoveries at both ends of the month.
+    Change($"""
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<119)
+        INSERT INTO scope_minutes SELECT {day}+i*600000000,1,i,i*10,0,1 FROM n;
+        INSERT INTO ui_display_records SELECT 'scope:1',0,start_ticks,start_ticks+600000000,
+            json_object('OriginalName','Synthetic part','GroupLabel',null,'MergeKey',null,'Rate','2'),1,0
+            FROM scope_minutes WHERE start_ticks>{day};
+        INSERT INTO scope_unallocated(start_ticks,end_ticks,scope_id,upload,download,quality)
+            VALUES({day}+600000000,{day}+900000000000,1,7,9,'recovered'),
+                  ({start.AddMinutes(-2).UtcTicks},{start.AddMinutes(2).UtcTicks},1,31,41,'recovered'),
+                  ({month.End.AddMinutes(-3).UtcTicks},{month.End.AddMinutes(4).UtcTicks},1,11,13,'recovered');
+        """);
+    ScopeLedgerMigration.InitializeHistorySummaries(path, path + ".bak");
+    using var reference = new ScopeLedger(path);
+    BuildSummaries(reference, month, path, 3);
+    using var reader = StartReader(binary, path);
+    int checks = 0;
+    void Check(ScopeQuery query, int hits)
+    {
+        // Larger page sizes bypass all summaries, forming an independent oracle.
+        var raw = reference.Query(query with { Page = 0, PageSize = 1000 });
+        if (raw.RecordCount >= 1000) throw new Exception("Synthetic oracle exceeded one raw page");
+        var offset = (long)query.Page * query.PageSize;
+        var expected = raw with { Records = raw.Records.Skip((int)Math.Min(offset, 1000)).Take(query.PageSize).ToArray() };
+        var actual = reference.Query(query, observer: m =>
+        {
+            if (m.HistoricalSummaryDays != hits) throw new Exception("C# page missed valid summaries");
+        });
+        if (JsonSerializer.Serialize(expected) != JsonSerializer.Serialize(actual))
+            throw new Exception($"C# summary paging mismatch for {query}");
+        Compare(reference, reader, query, 1, hits, expected);
+        checks++;
+    }
+    foreach (var size in new[] { 7, 50 })
+        for (int page = 1; page <= 270 / size + 1; page++)
+            Check(month with { Page = page, PageSize = size }, 3);
+    Check(month with { Page = int.MaxValue }, 3);
+    Check(month with { Page = 2, End = start.AddYears(1), Bucket = "month" }, 3);
+    Change($"UPDATE scope_minutes SET download=download+101 WHERE start_ticks={day}+600000000");
+    Check(month with { Page = 1 }, 2);
+    Check(month with { Page = 4 }, 2);
+    Change($"DELETE FROM history_summary_cache WHERE day={start.UtcTicks}");
+    Check(month with { Page = 4 }, 1);
+    Change($"DELETE FROM history_summary_days WHERE day={day}");
+    Check(month with { Page = 1 }, 1);
+    Finish(reader);
+    Console.WriteLine($"PASS: {checks} C# and Rust page comparisons against raw minutes and recovery rows.");
 }
 
 static void CheckSummaries(string directory, string binary)
@@ -388,7 +459,7 @@ static void CheckSummaries(string directory, string binary)
     Check(month with { Start = first.AddMinutes(1) }, 0);
     Check(month with { TimeZoneId = "UTC" }, 0);
     Check(month with { PageSize = 51 }, 0);
-    Compare(reference, reader, month with { Page = 1, PageSize = 2 }, 1);
+    Compare(reference, reader, month with { Page = 1, PageSize = 2 }, 1, 9);
     count++;
     Change($"UPDATE scope_minutes SET upload=upload+17 WHERE start_ticks={first.AddDays(7).UtcTicks}");
     Check(month, 8);

@@ -13,8 +13,12 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::{cmp::Reverse, collections::HashMap, str::FromStr};
 
-const DAY: i64 = 1440 * MINUTE;
+pub(crate) const DAY: i64 = 1440 * MINUTE;
 const OFFSET: i64 = 480 * MINUTE;
+pub(crate) fn day_start(ticks: i64) -> i64 {
+    (ticks + OFFSET) / DAY * DAY - OFFSET
+}
+
 const RULE: &str = "daily-v1|Asia/Shanghai|UTC+08-after-1992|exact-display-state|nonzero-top50";
 // Includes all revision triggers. A missing or changed trigger makes even
 // a matching cache revision unsafe. Unknown schemas use the raw reader.
@@ -38,7 +42,6 @@ fn eligible(q: &Query) -> bool {
     if q.basis != "local_proxy"
         || q.time_zone_id != "Asia/Shanghai"
         || !q.non_zero_records
-        || q.page != 0
         || !(1..=50).contains(&q.page_size)
         || q.scope_id.is_some()
         || q.scope_ids.is_some()
@@ -142,7 +145,7 @@ pub(crate) struct Detail {
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Piece {
-    day: i64,
+    pub day: i64,
     pub at: i64,
     pub count: u64,
     pub scopes: Vec<Part>,
@@ -211,7 +214,7 @@ impl Plan {
             return Ok(Self::default());
         }
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        let today = (EPOCH + now * SECOND + OFFSET) / DAY * DAY - OFFSET;
+        let today = day_start(EPOCH + now * SECOND);
         let mut stmt = tx.prepare(
             "SELECT d.day,c.payload,c.sha256 FROM history_summary_days d
              JOIN history_summary_cache c ON c.day=d.day AND c.revision=d.revision
@@ -221,7 +224,7 @@ impl Plan {
         let mut pieces = vec![];
         let mut windows = vec![];
         let mut until = end;
-        let mut needed = q.page_size as usize;
+        let mut needed = if q.page == 0 { q.page_size as usize } else { 0 };
         while let Some(row) = rows.next()? {
             let day: i64 = row.get(0)?;
             let payload = row.get_ref(1)?.as_str()?;
@@ -238,8 +241,8 @@ impl Plan {
             if !piece.valid(day, scopes) {
                 continue;
             }
-            // Cached minutes form one ordered stream. Its first page and
-            // the first page of the raw stream suffice for the merged page.
+            // Only the first page can always use the cached prefix. Later
+            // pages use the exact counts and read the selected detail days.
             piece.details.truncate(needed);
             needed -= piece.details.len();
             if day + DAY < until {
