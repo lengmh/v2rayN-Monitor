@@ -1,5 +1,6 @@
 import './style.css';
 import './ui.css';
+import { setupRetention } from './lib/retention.ts';
 import { chartSlots, shortLabel } from './lib/chart.ts';
 import { compareNames, compareBuckets } from './lib/comparison.ts';
 import { displayNodes } from './lib/display.ts';
@@ -122,7 +123,7 @@ let batchesRevision = 0;
 let trendDataContext = '';
 
 function expireSession(): void {
-  expired = true; pauseRefresh();
+  expired = true; pauseRefresh(); retention.expire();
   show('session-alert', true); put('refresh-note', '会话已失效');
   for (const id of writeControls) el<HTMLButtonElement>(id).disabled = true;
   invalidateCoreCapabilities('本机会话已失效，请从托盘重新打开页面。');
@@ -144,6 +145,7 @@ async function api<T>(path: string, options: RequestInit = {}, timeoutMs = 12000
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
 }
+const retention = setupRetention(api);
 const post = <T>(path: string, body: unknown): Promise<T> => api<T>(path, { method: 'POST', body: JSON.stringify(body) });
 const errorText = (error: unknown): string => error instanceof Error ? error.message : '操作失败，请检查本机采集器。';
 function coreDirectoryChanged(): boolean {
@@ -420,6 +422,8 @@ function selectPeriod(next: Period): void {
   selectRange();
 }
 function renderStatus(status: CollectorStatus): void {
+  put('retention-note', status.historyRemovedThrough ? `已清理至 ${status.historyRemovedThrough}（含）。更早的本机数据可能不完整，空白不代表零流量。` : '');
+  show('retention-note', !!status.historyRemovedThrough && (!statisticsSource || comparison));
   latestStatus = status;
   updateHistoryBasisControl();
   const states: Record<string, string> = { collecting: '正在采集', connected: '正在采集', running: '正在采集', ready: '已连接', baseline: '正在采样', reset: '正在采样', duplicate: '等待新采样', stale: '等待新采样', collector_stopped: '采集已停止', disconnected: '等待连接', waiting: '等待采样', unconfigured: '等待设置目录', unsupported: '当前模式不支持', error: '采集暂不可用', demo: '合成演示模式', needs_setup: '需要设置', needs_statistics: '需要开启统计', setup: '等待设置目录', needs_directory: '等待设置目录', unsupported_platform: '系统暂不支持', unsupported_configuration: '配置暂不支持', unsupported_connection: '连接字段暂不支持', unsupported_core: '内核暂不支持', unsupported_mode: '模式暂不支持', statistics_disabled: '需要开启统计', statistics_unavailable: '统计接口不可用', interface_unavailable: '统计接口不可用', invalid_metrics: '统计响应无效', missing_counters: '统计计数缺失', unavailable: '暂时无法读取', core_not_running: '等待内核运行', ambiguous_instance: '实例归属不明确', unsupported_version: '版本尚未核实', waiting_for_core: '等待内核加载', snapshot_changed: '正在切换配置', missing_database: '缺少配置数据库', unknown_node: '节点归属未知', ambiguous_node: '节点归属不明确', mapping_changed: '等待节点配置同步' };
@@ -787,6 +791,7 @@ function statisticLabels(): void {
   el('overview-view').classList.toggle('comparison-mode', comparison);
   show('export-button', !comparison);
   show('attribution-note', !provider);
+  show('retention-note', !!el('retention-note').textContent && (!provider || comparison));
   el('summary').classList.toggle('provider-summary', provider);
   show('raw-card', true); show('billed-card', true);
   put('source-caption', provider ? `服务商：${statisticsSource} · 与本机分别统计` : dimension ? `本机历史 · ${historyBasisLabels[historyBasis]}` : '本机采集 · 含恢复量');
@@ -1237,6 +1242,7 @@ function navigate(view: string): void {
   }
   if (!statisticsVisible()) { refreshController?.abort(); refreshController = null; setHistoryBusy(false); nodesController?.abort(); nodesController = null; }
   if (ready && !statisticsVisible()) void loadTimeZones();
+  if (ready && view === 'settings') void retention.load();
   if (ready) void refresh(true, true);
   if (view === 'provider' && ready) void loadBatches();
 }
@@ -1708,6 +1714,7 @@ async function start(): Promise<void> {
     updateCoreControls();
     updateProviderControls();
     if (!statisticsVisible()) void loadTimeZones();
+    if (activeView === 'settings') void retention.load();
     anchor = dateInZone(new Date(), settings.timeZoneId); updateRange(); show('demo-notice', settings.demo); show('demo-controls', settings.demo);
     scheduleRefresh(); await refresh(true, true);
     await loadSources();

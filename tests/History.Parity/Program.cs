@@ -304,8 +304,17 @@ static void CheckDictionary(string directory, string binary)
     using var after = new ScopeLedger(expanded);
     using var restored = StartReader(binary, packed);
     Compare(after, restored, month with { NonZeroRecords = false }, 1);
+    using (var pruned = new ScopeLedger(packed))
+    {
+        var result = pruned.Retention.Run(new(true, 0, 1), start.AddDays(3),
+            TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai"));
+        if (result.Days == 0) throw new Exception("No expired synthetic history removed");
+        // The same Rust process must see committed deletes and only reuse the remaining day.
+        Compare(pruned, restored, month, 1, 1);
+        Compare(pruned, restored, month with { NonZeroRecords = false }, 1);
+    }
     Finish(restored);
-    Console.WriteLine("PASS: v3 dictionary conversion, writes, cached and raw reads, reverse conversion.");
+    Console.WriteLine("PASS: v3 dictionary copies, writes, reverse conversion, cached and raw reads before and after retention.");
 }
 
 static void CheckSummaries(string directory, string binary)

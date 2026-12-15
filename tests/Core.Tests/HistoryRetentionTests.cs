@@ -1,0 +1,190 @@
+using Microsoft.Data.Sqlite;
+using V2rayNMonitor.Core;
+using Xunit;
+
+namespace V2rayNMonitor.Core.Tests;
+
+public sealed class HistoryRetentionTests : IDisposable
+{
+    private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("monitor-retention-synthetic-");
+    private string PathOf(string name = "synthetic.db") => Path.Combine(root.FullName, name);
+    private static readonly DateTimeOffset Today = new(2025, 3, 10, 0, 0, 0, TimeSpan.FromHours(-4));
+    private static TimeZoneInfo Zone => TimeZoneInfo.FindSystemTimeZoneById("America/New_York");
+    public void Dispose() => root.Delete(true);
+
+    private object? Sql(string sql, string? path = null)
+    {
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = path ?? PathOf(), Mode = SqliteOpenMode.ReadWrite, Pooling = false }.ToString());
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = sql;
+        return cmd.ExecuteScalar();
+    }
+
+    [Fact]
+    public void ScheduleSeparatesHourlyLimitFromDailyExpiry()
+    {
+        var policy = new HistoryPolicy(true, 2048, 30, 3);
+        Assert.Null(new HistoryPolicy().Due(Today, null, null, true));
+        Assert.Equal(0, policy.Due(Today, null, null, false)!.KeepDays);
+        Assert.Null(policy.Due(Today.AddMinutes(59), null, Today, false));
+        Assert.Equal(policy, policy.Due(Today.AddHours(10), null, Today.AddHours(9.5), false));
+        Assert.Null(policy.Due(Today.AddHours(10), DateOnly.FromDateTime(Today.Date), Today.AddHours(9.5), false));
+        Assert.Equal(policy, policy.Due(Today, null, Today, true));
+        Assert.Throws<ArgumentException>(() => new HistoryPolicy(true, 0, 0).Validate());
+        Assert.Throws<ArgumentException>(() => new HistoryPolicy(true, -1).Validate());
+        Assert.Throws<ArgumentException>(() => new HistoryPolicy(true, Hour: 24).Validate());
+    }
+
+    [Fact]
+    public void AgeUsesLocalMidnightAndRetainsLiveCursorsOpenGapsAndCrossingRecoveries()
+    {
+        using var ledger = new Ledger(PathOf(), true);
+        // The previous local day has only 23 hours.
+        var start = Today.AddHours(-23).UtcTicks;
+        ledger.Accept(new("synthetic", "a", "Synthetic", "p", "g", Today, 10, 20));
+        ledger.Accept(new("synthetic", "a", "Synthetic", "p", "g", Today.AddSeconds(1), 11, 22));
+        Sql($"""
+            INSERT INTO minutes SELECT {start}-600000000,node_key,5,6,0,1 FROM nodes;
+            INSERT INTO minutes SELECT {start},node_key,7,8,0,1 FROM nodes;
+            INSERT INTO unallocated(start_ticks,end_ticks,node_key,upload,download,quality)
+            SELECT {start}-3,{start},node_key,1,2,'synthetic' FROM nodes;
+            INSERT INTO unallocated(start_ticks,end_ticks,node_key,upload,download,quality)
+            SELECT {start}-3,{start}+1,node_key,1,2,'synthetic' FROM nodes;
+            INSERT INTO gaps(start_ticks,end_ticks,reason,is_open) VALUES
+              ({start}-2,{start},'closed',0),({start}-1,{start}-1,'open',1),({start}-1,{start}+1,'cross',0);
+            INSERT INTO ui_display_records SELECT node_key,1,start_ticks,end_ticks,json_object('OriginalName','Synthetic'),upload,download FROM unallocated;
+            """);
+        var rule = new HistoryPolicy(true, 0, 2);
+        Assert.True(ledger.Retention.Preview(rule, Today, Zone).WouldDelete);
+        Assert.Equal(0, ledger.Retention.Run(rule with { Enabled = false }, Today, Zone).Days);
+        Assert.Equal(3L, Sql("SELECT count(*) FROM minutes"));
+        var result = ledger.Retention.Run(rule, Today, Zone);
+        Assert.Equal(1, result.Days);
+        Assert.Equal(new DateOnly(2025, 3, 8), result.RemovedThrough);
+        Assert.Equal(start, Sql("SELECT min(start_ticks) FROM minutes"));
+        Assert.Equal(start + 1, Sql("SELECT end_ticks FROM unallocated"));
+        Assert.Equal(start + 1, Sql("SELECT end_ticks FROM ui_display_records WHERE kind=1"));
+        Assert.Equal(2L, Sql("SELECT count(*) FROM gaps"));
+        Assert.Equal(1L, Sql("SELECT count(*) FROM ui_display_cursors"));
+        ledger.Accept(new("synthetic", "a", "Synthetic", "p", "g", Today.AddSeconds(2), 14, 24));
+        Assert.Equal(4L, Sql("SELECT upload FROM minutes ORDER BY start_ticks DESC LIMIT 1"));
+        Assert.Equal(0, ledger.Retention.Run(rule, Today, Zone).Days);
+    }
+
+    [Fact]
+    public void CapStopsAtFirstFittingDayAndDoesNotEvictToday()
+    {
+        using var ledger = new Ledger(PathOf());
+        var start = Today.AddDays(-5).UtcTicks;
+        Sql($"""
+            INSERT INTO nodes SELECT value,'synthetic',value,'Synthetic' FROM json_each('[1,2,3,4]');
+            WITH RECURSIVE m(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM m WHERE i+1<6*1440)
+            INSERT INTO minutes SELECT {start}+i*600000000,node_key,7,11,0,1 FROM m CROSS JOIN nodes;
+            """);
+        var policy = new HistoryPolicy(true, 1);
+        var preview = ledger.Retention.Preview(policy, Today, TimeZoneInfo.Utc);
+        Assert.True(preview.Usage.OverLimit);
+        var result = ledger.Retention.Run(policy, Today, TimeZoneInfo.Utc);
+        Assert.InRange(result.Days, 1, 5);
+        Assert.True(result.After.Incremental);
+        Assert.False(result.After.OverLimit);
+        Assert.True(result.After.UsedBytes < result.Before.UsedBytes);
+        Assert.Equal(0, ledger.Retention.Run(policy, Today, TimeZoneInfo.Utc).Days);
+        var first = (long)Sql("SELECT min(start_ticks) FROM minutes")!;
+        Assert.Equal(result.RemovedThrough!.Value.AddDays(1), DateOnly.FromDateTime(new DateTime(first)));
+        // Today's protected data alone can exceed the soft cap.
+        Sql("UPDATE nodes SET name=hex(zeroblob(160000))");
+        var exhausted = ledger.Retention.Run(policy, Today, TimeZoneInfo.Utc);
+        Assert.True(exhausted.After.OverLimit);
+        Assert.Equal(Today.UtcDateTime.Date.Ticks, Sql("SELECT min(start_ticks) FROM minutes"));
+        Assert.Equal(0, ledger.Retention.Run(policy, Today, TimeZoneInfo.Utc).Days);
+    }
+
+    [Fact]
+    public void ReaderKeepsItsSnapshotWhileTheLiveLedgerIsPruned()
+    {
+        using var ledger = new Ledger(PathOf());
+        ledger.Accept(new("synthetic", "a", "Synthetic", "p", "g", Today.AddDays(-2), 0, 0));
+        ledger.Accept(new("synthetic", "a", "Synthetic", "p", "g", Today.AddDays(-2).AddSeconds(1), 5, 4));
+        using var reader = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = PathOf(), Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        reader.Open();
+        using var tx = reader.BeginTransaction(deferred: true);
+        using var query = reader.CreateCommand();
+        query.Transaction = tx;
+        query.CommandText = "SELECT count(*) FROM minutes";
+        Assert.Equal(1L, query.ExecuteScalar());
+        var result = ledger.Retention.Run(new(true, 0, 1), Today, Zone);
+        Assert.Equal(1, result.Days);
+        Assert.Equal(1L, query.ExecuteScalar());
+        Assert.Equal(0L, Sql("SELECT count(*) FROM minutes"));
+        Assert.True(new FileInfo(PathOf() + "-wal").Length > 0);
+        tx.Commit();
+        ledger.Accept(new("synthetic", "a", "Synthetic", "p", "g", Today, 7, 4));
+        Assert.Equal(1L, Sql("SELECT count(*) FROM cursors"));
+    }
+
+    [Fact]
+    public void ExistingV2ReusesFreePagesAndCleansBothMigratedAndOriginalRows()
+    {
+        using (var source = new Ledger(PathOf())) source.SeedDemo(Today);
+        Sql("PRAGMA auto_vacuum=NONE; VACUUM;");
+        ScopeLedgerMigration.Migrate(PathOf(), PathOf("synthetic-backup.db"));
+        using var ledger = new ScopeLedger(PathOf());
+        var result = ledger.Retention.Run(new(true, 0, 3), Today, Zone);
+        Assert.False(result.After.Incremental);
+        Assert.True(result.After.FreeBytes > 0);
+        Assert.Equal(Sql("SELECT count(*) FROM minutes"), Sql("SELECT count(*) FROM scope_minutes"));
+        Assert.True((long)Sql("SELECT count(*) FROM minutes")! < 10);
+        Assert.Equal(1200L, Sql("SELECT count(*) FROM minutes", PathOf("synthetic-backup.db")));
+    }
+
+    [Fact]
+    public void FailureRollsBackTheDay()
+    {
+        using var ledger = new Ledger(PathOf());
+        ledger.SeedDemo(Today);
+        var before = Sql("SELECT count(*) FROM minutes");
+        Sql("CREATE TRIGGER fail_test AFTER DELETE ON minutes BEGIN SELECT RAISE(ABORT,'synthetic failure'); END");
+        Assert.Throws<SqliteException>(() => ledger.Retention.Run(new(true, 0, 1), Today, Zone));
+        Assert.Equal(before, Sql("SELECT count(*) FROM minutes"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ScopedCleanupCoversProbesAndDictionaryAndPreservesBatchContinuity(bool compact)
+    {
+        var path = PathOf();
+        using (var source = ScopeLedger.CreateNew(path, true, true))
+        {
+            foreach (var second in new[] { -86400, -86399, 0, 1 })
+            {
+                var member = new MeasurementScope("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a")
+                    { CapturedName = new(second < 0 ? "Synthetic old" : "Synthetic recent") };
+                source.Accept(new("synthetic", "p", "g", Today.AddSeconds(second),
+                    [new(member, second + 86400, 0), new(member with { Basis = "probe_urltest_member" }, second + 86400, 0)], []));
+            }
+        }
+        ScopeLedgerMigration.InitializeHistorySummaries(path, PathOf("backup.db"));
+        if (compact)
+        {
+            ScopeLedgerMigration.CreateStorageCopy(path, PathOf("packed.db"), true);
+            path = PathOf("packed.db");
+        }
+        Sql("INSERT INTO history_summary_cache SELECT day,revision,'synthetic','{}','test' FROM history_summary_days", path);
+        using var ledger = new ScopeLedger(path);
+        var run = ledger.Retention.Run(new(true, 0, 1), Today, Zone);
+        // The minute is on March 8 (23:00). The recovery ends at the March 10 boundary.
+        Assert.Equal(2, run.Days);
+        Assert.Equal(2L, Sql("SELECT count(*) FROM scope_minutes", path));
+        Assert.Equal(2L, Sql("SELECT count(*) FROM ui_display_records WHERE kind=0", path));
+        Assert.Equal(2L, Sql("SELECT count(*) FROM scope_cursors", path));
+        Assert.Equal(1L, Sql("SELECT count(*) FROM scope_batches", path));
+        Assert.Equal(1L, Sql("SELECT count(*) FROM history_summary_cache", path));
+        Assert.Null(Sql("PRAGMA foreign_key_check", path));
+        if (compact) Assert.Equal(0L, Sql("SELECT count(*) FROM ui_snapshot_pool WHERE id NOT IN (SELECT snapshot FROM ui_display_records)", path));
+    }
+}

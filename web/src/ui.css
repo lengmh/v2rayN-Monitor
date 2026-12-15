@@ -427,3 +427,11 @@ tbody tr:hover { background: var(--hover); }
   .comparison-panel > .panel-heading:has(.comparison-heading-actions) { flex-wrap: wrap; }
   .comparison-heading-actions { margin-left: auto; }
 }
+
+#retention-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
+.retention-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr)); gap: 12px; margin: 8px 0 12px; }
+.retention-options input { display: block; margin-top: 6px; }
+#retention-fields input[type="checkbox"] { width: 16px; min-height: 16px; flex-shrink: 0; }
+.retention-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+#retention-confirm-row[hidden], #retention-reload[hidden] { display: none; }
+#retention-panel .error { color: var(--error); }

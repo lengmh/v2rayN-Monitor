@@ -9,7 +9,7 @@ export interface CoreActionResult {
   runtime?: { state: string; coreName: string | null; fileIdentityVerified: boolean; statisticsAvailable: boolean; memberCount: number; probeState: string; checkedAt: string };
 }
 export interface ProxyCollectionScope { basis: 'routed_proxy' | 'xray_outbound_proxy' | 'xray_outbound_members'; isPartial: boolean; uncollectedOutbounds: number; uncollectedGroups: number; collectedOutbounds?: number; collectedGroups?: number; description: string }
-export interface CollectorStatus { state: string; message: string; currentNode: string | null; lastSample: string | null; uploadPerSecond: string | null; downloadPerSecond: string | null; demo: boolean; scope?: ProxyCollectionScope | null; collectionBasis?: string; historyBases?: string[]; probes?: { historyEnabled: boolean; state: string; message: string } | null }
+export interface CollectorStatus { state: string; message: string; currentNode: string | null; lastSample: string | null; uploadPerSecond: string | null; downloadPerSecond: string | null; demo: boolean; scope?: ProxyCollectionScope | null; collectionBasis?: string; historyBases?: string[]; historyRemovedThrough?: string | null; probes?: { historyEnabled: boolean; state: string; message: string } | null }
 export interface NodeInfo { key: string; name: string }
 export interface TrafficDisplay { originalName: string | null; groups: string[]; mergeKey: string | null; rate: string | null; rateStatus: string; estimatedBilledBytes: string | null; estimateCoveredBytes: string; estimateUnknownBytes: string }
 export interface LocalNode extends NodeInfo { upload: string; download: string; recoveredUpload?: string; recoveredDownload?: string; display?: TrafficDisplay | null }

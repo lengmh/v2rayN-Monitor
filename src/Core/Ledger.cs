@@ -11,6 +11,7 @@ public sealed class Ledger : IDisposable
     private const long ShortInterval = 10 * TimeSpan.TicksPerSecond;
     private readonly object gate = new();
     private readonly SqliteConnection connection;
+    public HistoryRetention Retention => new(connection, gate, scopes: false, display, summaries: false);
     private readonly TrafficDisplayStore? display;
     public bool SupportsDisplayMetadata => display is not null;
     private bool disposed;
@@ -28,6 +29,7 @@ public sealed class Ledger : IDisposable
         try
         {
             connection.Open();
+            if (Scalar(null, "PRAGMA page_count;") == 0) Execute(null, "PRAGMA auto_vacuum=INCREMENTAL;");
             Execute(null, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
             var version = Scalar(null, "PRAGMA user_version;");
             if (version > 1) throw new InvalidOperationException("This ledger was created by a newer application version.");

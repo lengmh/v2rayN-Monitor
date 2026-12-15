@@ -1983,3 +1983,38 @@ test('comparison list flex layout anchors pagination without stretching table ro
     }
   } finally { dom.window.close(); }
 });
+
+test('retention is lazy, previews without deleting, and invalidates confirmation when the rule changes', async t => {
+  const policy = { enabled: false, maxMiB: 2048, keepDays: 0, hour: 3 };
+  const preview = { today: '2025-03-10', oldestDay: '2024-01-01', wouldDelete: true,
+    usage: { usedBytes: 3500000000, freeBytes: 0, incremental: true, overLimit: true } };
+  const { w, calls, get, change, submit } = await fixture(t, {
+    '/api/retention': (_, options) => options.body ? Response.json({ saved: true }) :
+      Response.json({ policy, preview, revision: 'demo', timeZoneId: 'UTC', running: false }),
+    '/api/retention/preview': () => Response.json({ preview, timeZoneId: 'UTC' })
+  });
+  const writes = () => calls.filter(c => c.path === '/api/retention' && c.body);
+  assert.equal(calls.some(c => c.path.startsWith('/api/retention')), false);
+  w.document.querySelector('.nav-item[data-view=settings]').click();
+  await until(() => !get('retention-fields').disabled);
+  assert.equal(get('retention-size').value, '2048');
+  get('retention-enabled').click();
+  submit('retention-form');
+  assert.equal(writes().length, 0);
+  get('retention-preview').click();
+  await until(() => !get('retention-confirm-row').hidden);
+  assert.match(get('retention-preview-text').textContent, /2024-01-01/);
+  assert.equal(writes().length, 0);
+  get('retention-confirm').click();
+  assert.equal(get('retention-save').disabled, false);
+  change('retention-days', '30');
+  assert.equal(get('retention-save').disabled, true);
+  assert.equal(get('retention-confirm').checked, false);
+  get('retention-preview').click();
+  await until(() => !get('retention-confirm-row').hidden);
+  get('retention-confirm').click();
+  submit('retention-form');
+  await until(() => writes().length === 1);
+  assert.deepEqual(writes()[0].body, { policy: { ...policy, enabled: true, keepDays: 30 },
+    confirm: true, revision: 'demo', timeZoneId: 'UTC' });
+});

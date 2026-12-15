@@ -20,7 +20,7 @@ public sealed record ProviderTrackingPrompt(string DatabasePath, string BackupPa
 public sealed record ProviderTrackingResult(string State, string? BackupPath = null,
     long? PreservedBatches = null, long? PreservedRecords = null);
 
-public sealed class MonitorServer : IAsyncDisposable
+public sealed partial class MonitorServer : IAsyncDisposable
 {
     private WebApplication app = null!;
     private readonly string dataDir;
@@ -88,6 +88,7 @@ public sealed class MonitorServer : IAsyncDisposable
         imports = new(Path.Combine(directory, "provider.db"));
         status = new("setup", "选择 v2rayN 数据目录，开始只读采集。", Demo: demo,
             CollectionBasis: useScopeLedger ? "actual_member" : "legacy_proxy", Probes: DefaultProbeStatus);
+        LoadRetention();
         if (demo) { Ledger.SeedDemo(DateTimeOffset.UtcNow); status = new("demo", "合成演示数据，不连接真实代理。", Demo: true); }
     }
     public static Task<MonitorServer> StartAsync(string directory, string webRoot, bool demo = false, CancellationToken ct = default,
@@ -105,7 +106,12 @@ public sealed class MonitorServer : IAsyncDisposable
         Func<ProviderTrackingPrompt, CancellationToken, Task<bool>>? confirmProviderTracking)
     {
         var server = new MonitorServer(directory, demo, useScopeLedger, useProbeLedger, inspectCoreCapabilities, coreAction, invalidateCoreActions, confirmProviderTracking);
-        try { await server.StartWebAsync(webRoot, ct).ConfigureAwait(false); return server; }
+        try
+        {
+            await server.StartWebAsync(webRoot, ct).ConfigureAwait(false);
+            server.retentionWorker = Task.Run(server.RetentionLoopAsync);
+            return server;
+        }
         catch { await server.DisposeAsync().ConfigureAwait(false); throw; }
     }
     public string IssueLaunchUrl()
@@ -191,9 +197,11 @@ public sealed class MonitorServer : IAsyncDisposable
         });
         app.MapGet("/api/status", () => Volatile.Read(ref status) with
         {
+            HistoryRemovedThrough = Volatile.Read(ref retentionState).RemovedThrough,
             HistoryBases = Scopes is null ? ["local_proxy"] :
                 ["local_proxy", .. Scopes.Bases.Where(x => !x.StartsWith("probe_", StringComparison.Ordinal))]
         });
+        MapRetention();
         app.MapGet("/api/settings", () => Settings);
         app.MapPost("/api/settings", (AppSettings value) => { UpdateSettings(value); return Results.Ok(Settings); });
         app.MapGet("/api/core-capabilities", (Func<HttpContext, Task<IResult>>)InspectCoreCapabilitiesAsync);
@@ -503,6 +511,7 @@ public sealed class MonitorServer : IAsyncDisposable
         if (app is not null)
         {
             await app.StopAsync().ConfigureAwait(false);
+            await retentionWorker.ConfigureAwait(false);
             // A committed core replacement finishes verification/recovery even after HTTP cancellation.
             await capabilityGate.WaitAsync().ConfigureAwait(false);
             capabilityGate.Release();

@@ -6,6 +6,8 @@ public sealed record StorageCopyResult(bool Compact, long Rows, long DistinctSna
 
 public static partial class ScopeLedgerMigration
 {
+    internal const string SnapshotIndex = "CREATE INDEX ui_snapshot_refs ON ui_display_records(snapshot)";
+
     // The source always remains the rollback copy. Publish only a new, verified
     // file. Never rename a running ledger or replace an old backup.
     public static StorageCopyResult CreateStorageCopy(string historyPath, string outputPath, bool compact)
@@ -50,7 +52,8 @@ public static partial class ScopeLedgerMigration
                         FROM previous_records r NOT INDEXED JOIN ui_snapshot_pool p ON {key} ORDER BY r.rowid;
                         DROP TABLE previous_records;
                         """);
-                    if (!compact) Execute(db, tx, "DROP TABLE ui_snapshot_pool;");
+                    if (compact) Execute(db, tx, SnapshotIndex);
+                    else Execute(db, tx, "DROP TABLE ui_snapshot_pool;");
                     if (summaries)
                         foreach (var (name, sql) in ScopeLedger.HistoricalSummaries.Definitions)
                             if (name.StartsWith("history_summary_ui_display_records_", StringComparison.Ordinal))
@@ -96,10 +99,10 @@ public static partial class ScopeLedgerMigration
         var summaries = ScopeLedger.HistoricalSummaries.IsInitialized(db, null);
         Require(Scalar(db, null, "SELECT count(*) FROM sqlite_schema WHERE type='table'") ==
             13 + (summaries ? 2 : 0) + (compact ? 1 : 0), "Unexpected history tables.");
-        Require(Scalar(db, null, """
+        Require(Scalar(db, null, $"""
             SELECT count(*) FROM sqlite_schema WHERE type='view' OR
                 (type='trigger' AND name NOT GLOB 'history_summary_*') OR
-                (type='index' AND tbl_name IN ('ui_display_records','ui_snapshot_pool') AND sql IS NOT NULL)
+                (type='index' AND tbl_name IN ('ui_display_records','ui_snapshot_pool') AND sql IS NOT NULL AND sql<>'{SnapshotIndex}')
             """) == 0, "Unsupported display indexes, views or triggers.");
         return summaries;
     }

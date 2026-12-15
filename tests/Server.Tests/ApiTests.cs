@@ -24,6 +24,62 @@ public sealed class ApiTests : IAsyncLifetime
         var response = await client.PostAsJsonAsync("/api/session", new { token });
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
     }
+    [Fact]
+    public async Task RetentionRequiresSessionAndConfirmationPersistsAndRunsWithoutABrowser()
+    {
+        const string url = "/api/retention";
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync(url)).StatusCode);
+        await Login();
+        server.UpdateSettings(server.Settings with { TimeZoneId = "UTC" });
+        var old = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-5).AddHours(12));
+        server.Ledger.Accept(new("synthetic", "node", "Synthetic", "p", "g", old, 0, 0));
+        server.Ledger.Accept(new("synthetic", "node", "Synthetic", "p", "g", old.AddSeconds(1), 1, 2));
+        var initial = await client.GetFromJsonAsync<JsonElement>(url);
+        Assert.False(initial.GetProperty("policy").GetProperty("enabled").GetBoolean());
+        Assert.Equal(2048, initial.GetProperty("policy").GetProperty("maxMiB").GetInt32());
+        var revision = initial.GetProperty("revision").GetGuid();
+        var policy = new V2rayNMonitor.Core.HistoryPolicy(true, 0, 1, 0);
+        var request = new { policy, revision, timeZoneId = initial.GetProperty("timeZoneId").GetString(), confirm = false };
+        var preview = await client.PostAsJsonAsync(url + "/preview", policy);
+        Assert.True((await preview.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("preview").GetProperty("wouldDelete").GetBoolean());
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(url, request)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.PostAsJsonAsync(url, request with { confirm = true, policy = policy with { KeepDays = 0 } })).StatusCode);
+        Assert.False(File.Exists(Path.Combine(root, "retention.json")));
+        Assert.True(server.Ledger.Retention.Preview(policy, DateTimeOffset.UtcNow, TimeZoneInfo.Utc).WouldDelete);
+        (await client.PostAsJsonAsync(url, request with { confirm = true })).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Conflict, (await client.PostAsJsonAsync(url, request with { confirm = true })).StatusCode);
+        for (var i = 0; i < 200 && (await client.GetFromJsonAsync<JsonElement>(url)).GetProperty("running").GetBoolean(); i++)
+            await Task.Delay(20);
+        Assert.False(server.Ledger.Retention.Preview(policy, DateTimeOffset.UtcNow, TimeZoneInfo.Utc).WouldDelete);
+        var status = await client.GetFromJsonAsync<JsonElement>("/api/status");
+        Assert.Equal(JsonValueKind.String, status.GetProperty("historyRemovedThrough").ValueKind);
+        await server.DisposeAsync();
+        client.Dispose();
+        server = await MonitorServer.StartAsync(root, Path.Combine(root, "web"));
+        client = new(new HttpClientHandler { UseCookies = true, UseProxy = false }) { BaseAddress = new(server.Address) };
+        await Login();
+        var saved = await client.GetFromJsonAsync<JsonElement>(url);
+        Assert.True(saved.GetProperty("policy").GetProperty("enabled").GetBoolean());
+        Assert.Equal(1, saved.GetProperty("last").GetProperty("days").GetInt32());
+        Assert.Equal(HttpStatusCode.OK, (await client.PostAsJsonAsync(url, request with
+            { revision = saved.GetProperty("revision").GetGuid(), policy = policy with { Enabled = false } })).StatusCode);
+        Assert.False((await client.GetFromJsonAsync<JsonElement>(url)).GetProperty("policy").GetProperty("enabled").GetBoolean());
+    }
+
+    [Fact]
+    public async Task InvalidSavedRetentionCannotEnableDeletionAtStartup()
+    {
+        await server.DisposeAsync();
+        client.Dispose();
+        File.WriteAllText(Path.Combine(root, "retention.json"), """{"policy":{"enabled":true,"keepDays":1}}""");
+        server = await MonitorServer.StartAsync(root, Path.Combine(root, "web"));
+        client = new(new HttpClientHandler { UseCookies = true, UseProxy = false }) { BaseAddress = new(server.Address) };
+        await Login();
+        var state = await client.GetFromJsonAsync<JsonElement>("/api/retention");
+        Assert.False(state.GetProperty("policy").GetProperty("enabled").GetBoolean());
+        Assert.Equal(JsonValueKind.String, state.GetProperty("error").ValueKind);
+    }
+
     private async Task StartCapabilityServer(Func<string, CancellationToken, Task<V2rayNMonitor.Core.CoreCapabilityInspection>> inspect,
         int version = 1, bool demo = false)
     {

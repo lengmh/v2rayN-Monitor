@@ -14,6 +14,7 @@ public sealed partial class ScopeLedger : IDisposable
     internal const long ShortInterval = 10 * TimeSpan.TicksPerSecond;
     private readonly object gate = new();
     private readonly SqliteConnection connection;
+    public HistoryRetention Retention => new(connection, gate, scopes: true, display, historySummaries is not null);
     private readonly TrafficDisplayStore? display;
     private readonly HistoricalSummaries? historySummaries;
     public bool SupportsDisplayMetadata => display is not null;
