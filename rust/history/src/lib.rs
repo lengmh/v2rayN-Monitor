@@ -40,6 +40,12 @@ struct Scope {
     fallback: Snapshot,
 }
 
+enum Layout {
+    None,
+    Inline,
+    Dictionary,
+}
+
 pub struct Reader(Connection);
 
 impl Reader {
@@ -90,6 +96,15 @@ impl Reader {
             |r| r.get(0),
         )?;
         ensure!(tables == 0 || tables == 2, "incomplete display extension");
+        let pool: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='ui_snapshot_pool')",
+            [], |r| r.get(0))?;
+        let layout = match (tables, pool, version) {
+            (0, false, _) => Layout::None,
+            (2, false, _) => Layout::Inline,
+            (2, true, 3) => Layout::Dictionary,
+            _ => anyhow::bail!("unsupported snapshot dictionary"),
+        };
         let scopes = directory(&tx, q)?;
         let ids = serde_json::to_string(&scopes.keys().collect::<Vec<_>>())?;
         let mut agg = Aggregate::new(q)?;
@@ -109,7 +124,7 @@ impl Reader {
             &tx,
             &scopes,
             &ids,
-            tables == 2,
+            layout,
             &mut agg,
             plan.windows.as_deref(),
         )?;
@@ -204,13 +219,19 @@ fn project<'a>(
     tx: &Transaction<'_>,
     scopes: &'a HashMap<i64, Scope>,
     ids: &str,
-    display: bool,
+    layout: Layout,
     agg: &mut Aggregate<'a>,
     windows: Option<&str>,
 ) -> Result<()> {
-    let (fields, join, order) = if display {
+    let (fields, join, order) = if !matches!(layout, Layout::None) {
+        let snapshot = if matches!(layout, Layout::Dictionary) {
+            // Missing references must fail parsing, not silently lose evidence.
+            "CASE WHEN d.rowid IS NOT NULL THEN COALESCE((SELECT value FROM ui_snapshot_pool WHERE id=d.snapshot),'') END,d.upload,d.download"
+        } else {
+            "d.snapshot,d.upload,d.download"
+        };
         (
-            "d.snapshot,d.upload,d.download",
+            snapshot,
             "LEFT JOIN ui_display_records d ON d.entity_key='scope:'||t.scope_id AND d.kind=t.kind
                 AND d.start_ticks=t.start_ticks AND d.end_ticks=t.end_ticks",
             ",d.rowid",

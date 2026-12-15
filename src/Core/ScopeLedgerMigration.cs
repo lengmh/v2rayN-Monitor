@@ -10,7 +10,7 @@ public sealed record HistorySummaryMigrationResult(string HistoryPath, string Ba
 public sealed record OfflineMigrationResult(string HistoryPath, string BackupPath, int HistoryVersion);
 
 /// <summary>Explicit offline migration. The caller must stop all writers and obtain authorization first.</summary>
-public static class ScopeLedgerMigration
+public static partial class ScopeLedgerMigration
 {
     private static readonly Dictionary<string, string> Columns = new()
     {

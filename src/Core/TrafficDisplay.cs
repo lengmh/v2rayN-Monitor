@@ -11,7 +11,7 @@ public sealed record TrafficDisplay(string? OriginalName, IReadOnlyList<string> 
     string? Rate, string RateStatus, string? EstimatedBilledBytes, string EstimateCoveredBytes, string EstimateUnknownBytes);
 
 // This optional extension shares the history transaction. Opening an old ledger never creates it.
-internal sealed class TrafficDisplayStore(SqliteConnection db)
+internal sealed class TrafficDisplayStore(SqliteConnection db, bool compact)
 {
     internal const string Schema = """
         CREATE TABLE ui_display_cursors (
@@ -24,6 +24,21 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
             download INTEGER NOT NULL CHECK(typeof(download)='integer' AND download>=0),
             PRIMARY KEY(entity_key,kind,start_ticks,end_ticks,snapshot));
         """;
+
+    internal const string PoolSchema = "CREATE TABLE ui_snapshot_pool (id INTEGER PRIMARY KEY, value TEXT NOT NULL UNIQUE);";
+    internal static readonly string CompactSchema = Schema.Replace("snapshot TEXT NOT NULL,",
+        "snapshot INTEGER NOT NULL REFERENCES ui_snapshot_pool(id),", StringComparison.Ordinal);
+    internal bool Compact => compact;
+    internal static bool HasPool(SqliteConnection db, SqliteTransaction? tx)
+    {
+        using var command = db.CreateCommand();
+        command.Transaction = tx;
+        command.CommandText = "SELECT count(*) FROM sqlite_schema WHERE name='ui_snapshot_pool'";
+        return (long)command.ExecuteScalar()! != 0;
+    }
+    internal static string SnapshotSql(bool pooled) => pooled
+        ? "(SELECT value FROM ui_snapshot_pool WHERE id=ui_display_records.snapshot)"
+        : "snapshot";
 
     internal sealed record Snapshot(string OriginalName, string? GroupLabel, string? MergeKey, string? Rate);
     internal sealed record Part(Snapshot Snapshot, long Upload, long Download);
@@ -73,8 +88,14 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
         using var count = db.CreateCommand();
         count.Transaction = transaction;
         count.CommandText = "SELECT count(*) FROM sqlite_schema WHERE name IN ('ui_display_cursors','ui_display_records');";
-        if (Convert.ToInt64(count.ExecuteScalar(), CultureInfo.InvariantCulture) == 0) return null;
-        foreach (Match m in Regex.Matches(Schema, @"CREATE TABLE (\w+)[\s\S]*?;"))
+        var pooled = HasPool(db, transaction);
+        if (Convert.ToInt64(count.ExecuteScalar(), CultureInfo.InvariantCulture) == 0 && !pooled) return null;
+        if (pooled)
+        {
+            count.CommandText = "PRAGMA user_version";
+            if ((long)count.ExecuteScalar()! != 3) throw new InvalidOperationException("Snapshot dictionaries require v3.");
+        }
+        foreach (Match m in Regex.Matches(pooled ? CompactSchema + PoolSchema : Schema, @"CREATE TABLE (\w+)[\s\S]*?;"))
         {
             using var command = db.CreateCommand();
             command.Transaction = transaction;
@@ -84,7 +105,7 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
             if (command.ExecuteScalar() is not string actual || Normalize(actual) != Normalize(m.Value))
                 throw new InvalidOperationException("Unsupported UI display metadata schema.");
         }
-        return new(db);
+        return new(db, pooled);
     }
 
     internal static Snapshot? Capture(string basis, string? nodeKey, CapturedNodeName? name)
@@ -116,18 +137,27 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
     internal void Add(SqliteTransaction transaction, string key, long start, long end, long upload, long download, string? snapshot)
     {
         if (snapshot is null) return;
+        object stored = snapshot;
+        if (compact)
+        {
+            using var intern = Command(transaction, """
+                INSERT INTO ui_snapshot_pool(value) VALUES($value) ON CONFLICT(value) DO NOTHING;
+                SELECT id FROM ui_snapshot_pool WHERE value=$value;
+                """, ("$value", snapshot));
+            stored = (long)intern.ExecuteScalar()!;
+        }
         long up = 0, down = 0;
         using (var old = Command(transaction, """
             SELECT upload,download FROM ui_display_records
             WHERE entity_key=$key AND kind=0 AND start_ticks=$start AND end_ticks=$end AND snapshot=$snapshot;
-            """, ("$key", key), ("$start", start), ("$end", end), ("$snapshot", snapshot)))
+            """, ("$key", key), ("$start", start), ("$end", end), ("$snapshot", stored)))
         using (var reader = old.ExecuteReader())
             if (reader.Read()) { up = reader.GetInt64(0); down = reader.GetInt64(1); }
         using var command = Command(transaction, """
             INSERT INTO ui_display_records(entity_key,kind,start_ticks,end_ticks,snapshot,upload,download)
             VALUES($key,0,$start,$end,$snapshot,$up,$down)
             ON CONFLICT(entity_key,kind,start_ticks,end_ticks,snapshot) DO UPDATE SET upload=excluded.upload,download=excluded.download;
-            """, ("$key", key), ("$start", start), ("$end", end), ("$snapshot", snapshot),
+            """, ("$key", key), ("$start", start), ("$end", end), ("$snapshot", stored),
             ("$up", checked(up + upload)), ("$down", checked(down + download)));
         command.ExecuteNonQuery();
     }
@@ -136,8 +166,8 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
     // existing entity/kind/start index. Only minutes match by exact start. Keep all
     // overlapping recoveries. Merge only rowids in the temporary index so that
     // SQLite need not sort full JSON snapshots to preserve part insertion order.
-    private const string WindowPartsSql = """
-        SELECT entity_key,kind,start_ticks,end_ticks,snapshot,upload,download FROM ui_display_records
+    private static string WindowPartsSql(bool pooled) => $"""
+        SELECT entity_key,kind,start_ticks,end_ticks,{SnapshotSql(pooled)},upload,download FROM ui_display_records
         WHERE rowid IN (
             SELECT rowid
             FROM ui_display_records
@@ -159,8 +189,8 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
         if (entities is { Count: 0 }) return [];
         // Preserve the original table-scan part order even when the entity index is used.
         // Wide local-proxy queries avoid entity-index lookups followed by a rowid sort.
-        using var command = Command(transaction, boundMinutes && entities is not null ? WindowPartsSql : $"""
-            SELECT entity_key,kind,start_ticks,end_ticks,snapshot,upload,download FROM ui_display_records{(scan ? " NOT INDEXED" : "")}
+        using var command = Command(transaction, boundMinutes && entities is not null ? WindowPartsSql(compact) : $"""
+            SELECT entity_key,kind,start_ticks,end_ticks,{SnapshotSql(compact)},upload,download FROM ui_display_records{(scan ? " NOT INDEXED" : "")}
             WHERE start_ticks<$end AND end_ticks>$start
             """ + (entities is null ? "" : " AND entity_key IN (SELECT value FROM json_each($entities))") + " ORDER BY rowid;",
             ("$start", start), ("$end", end),

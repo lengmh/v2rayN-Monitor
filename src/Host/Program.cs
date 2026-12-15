@@ -21,7 +21,9 @@ internal static class Program
         if (index >= 0 && index + 1 < args.Length) root = Path.GetFullPath(args[index + 1]);
         var initializeDisplay = args.Contains("--initialize-display-metadata", StringComparer.Ordinal);
         var initializeSummaries = args.Contains("--initialize-history-summaries", StringComparer.Ordinal);
-        var offlineInitialization = initializeDisplay || initializeSummaries;
+        var compact = args.Contains("--compact-history-copy", StringComparer.Ordinal);
+        var expand = args.Contains("--expand-history-copy", StringComparer.Ordinal);
+        var offlineInitialization = initializeDisplay || initializeSummaries || compact || expand;
         // Parse only here; when this instance owns the data directory, open the ledger and
         // start the collector *before* launching v2rayN. The first sample is still a baseline.
         string? linkedExecutable;
@@ -55,9 +57,17 @@ internal static class Program
             try
             {
                 var backup = Array.IndexOf(args, "--backup");
-                if (demo || initializeDisplay && initializeSummaries)
+                if (demo || new[] { initializeDisplay, initializeSummaries, compact, expand }.Count(x => x) != 1)
                     throw new ArgumentException("Select one offline initialization on an explicit real-ledger directory.");
                 if (index < 0 || index + 1 >= args.Length) throw new ArgumentException("An explicit --data-dir is required.");
+                if (compact || expand)
+                {
+                    var output = Array.IndexOf(args, "--output");
+                    if (output < 0 || output + 1 >= args.Length) throw new ArgumentException("A new --output file is required.");
+                    var report = ScopeLedgerMigration.CreateStorageCopy(Path.Combine(root, "history.db"), args[output + 1], compact);
+                    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(report));
+                    return;
+                }
                 if (backup < 0 || backup + 1 >= args.Length) throw new ArgumentException("A fresh --backup path is required.");
                 object result = initializeSummaries
                     ? ScopeLedgerMigration.InitializeHistorySummaries(Path.Combine(root, "history.db"), args[backup + 1])

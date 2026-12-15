@@ -68,6 +68,7 @@ try
     }
     Console.WriteLine($"PASS: {checks} full ScopeHistory comparisons, v2/v3 with and without display snapshots.");
     CheckSummaries(root.FullName, binary);
+    CheckDictionary(root.FullName, binary);
     if (args.Length == 2)
     {
         var path = Path.Combine(root.FullName, "synthetic-bench.db");
@@ -114,18 +115,29 @@ try
             Compare(reference, reader, month, 8, 30);
             Finish(reader);
         }
+        var copy = path + ".compact";
+        var result = ScopeLedgerMigration.CreateStorageCopy(path, copy, true);
+        Console.WriteLine(result);
+        if (result.OutputBytes >= result.SourceBytes) throw new Exception("Synthetic dictionary failed to shrink");
+        using (var reference = new ScopeLedger(copy, new SyntheticClock(end.AddHours(-1))))
+        using (var reader = StartReader(binary, copy))
+        {
+            Compare(reference, reader, month, 8, 30);
+            Compare(reference, reader, month with { Page = 1 }, 8);
+            Finish(reader);
+        }
     }
 }
 finally { root.Delete(recursive: true); }
 
-static string Digest(string path)
+static string Digest(string path, bool ignoreEmptyWal = false)
 {
     static string Hash(string file)
     {
         using var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         return Convert.ToHexString(SHA256.HashData(stream));
     }
-    return Hash(path) + (File.Exists(path + "-wal") ? Hash(path + "-wal") : "");
+    return Hash(path) + (File.Exists(path + "-wal") && (!ignoreEmptyWal || new FileInfo(path + "-wal").Length != 0) ? Hash(path + "-wal") : "");
 }
 
 static Process StartReader(string binary, string path) => Process.Start(new ProcessStartInfo(binary)
@@ -243,6 +255,57 @@ static void BuildSummaries(ScopeLedger ledger, ScopeQuery query, string path, in
         if (m.HistoricalSummaryDays != expected || m.RawSummaryDays != 0)
             throw new Exception($"Expected {expected} C# daily summaries, got {m.HistoricalSummaryDays}");
     });
+}
+
+static void CheckDictionary(string directory, string binary)
+{
+    var path = Path.Combine(directory, "dictionary-source.db");
+    var packed = Path.Combine(directory, "dictionary-compact.db");
+    var expanded = Path.Combine(directory, "dictionary-expanded.db");
+    var start = new DateTimeOffset(2024, 1, 1, 0, 0, 0, TimeSpan.FromHours(8));
+    var month = new ScopeQuery("local_proxy", start, start.AddMonths(1), "Asia/Shanghai", "day")
+        { NonZeroRecords = true };
+    using (var ledger = ScopeLedger.CreateNew(path, true, true)) Seed(ledger, true, start.AddHours(6));
+    ScopeLedgerMigration.InitializeHistorySummaries(path, path + ".bak");
+    using (var builder = new ScopeLedger(path)) BuildSummaries(builder, month, path, 2);
+    // SQLite may create an empty WAL when opening a closed database read-only.
+    var original = Digest(path, ignoreEmptyWal: true);
+    var report = ScopeLedgerMigration.CreateStorageCopy(path, packed, true);
+    if (report.Rows == 0 || report.DistinctSnapshots == 0 || Digest(path, ignoreEmptyWal: true) != original)
+        throw new Exception("Unexpected source change or empty dictionary");
+    try
+    {
+        ScopeLedgerMigration.CreateStorageCopy(path, packed, true);
+        throw new Exception("Output overwrite accepted");
+    }
+    catch (IOException) { }
+    using (var reference = new ScopeLedger(path))
+    using (var compact = new ScopeLedger(packed))
+    using (var reader = StartReader(binary, packed))
+    {
+        foreach (var query in new[] { month, month with { Page = 1, PageSize = 2 }, month with { ScopeName = "Synthetic A 2x" } })
+        {
+            Compare(reference, reader, query, 1, query == month ? 2 : 0);
+            if (JsonSerializer.Serialize(reference.Query(query)) != JsonSerializer.Serialize(compact.Query(query)))
+                throw new Exception("Compact C# query mismatch");
+        }
+        // Exercise the normal writer and reuse an existing dictionary entry.
+        var member = new MeasurementScope("actual_member", "index_id", "a", "Synthetic A", "a", "fixture-a")
+            { CapturedName = new("Synthetic A 2x", "合成组") };
+        foreach (var second in new[] { 0, 1, 2, 61, 62 })
+            compact.Accept(new("synthetic-extra", "fresh", "new", start.AddDays(3).AddSeconds(second),
+                [new ScopeReading(member, second * 11, second * 5)], []));
+        Compare(compact, reader, month with { NonZeroRecords = false }, 1);
+        BuildSummaries(compact, month, packed, 3);
+        Compare(compact, reader, month, 1, 3);
+        Finish(reader);
+    }
+    ScopeLedgerMigration.CreateStorageCopy(packed, expanded, false);
+    using var after = new ScopeLedger(expanded);
+    using var restored = StartReader(binary, packed);
+    Compare(after, restored, month with { NonZeroRecords = false }, 1);
+    Finish(restored);
+    Console.WriteLine("PASS: v3 dictionary conversion, writes, cached and raw reads, reverse conversion.");
 }
 
 static void CheckSummaries(string directory, string binary)
