@@ -2,6 +2,7 @@ use crate::{
     Query, Scope,
     calendar::{iso, ticks},
     display::{Display, Snapshot},
+    summary::{Amount, Piece, Rank},
 };
 use anyhow::{Result, ensure};
 use chrono_tz::Tz;
@@ -52,6 +53,11 @@ struct Stats {
     display: Display,
 }
 impl Stats {
+    fn merge(&mut self, amount: &Amount) {
+        self.total.up += amount.up;
+        self.total.down += amount.down;
+        self.display.merge(&amount.display);
+    }
     fn add(&mut self, value: &ValueSlice, recovery: bool) {
         self.total.add(value.bytes);
         if recovery {
@@ -72,6 +78,8 @@ pub(crate) struct Record<'a> {
     pub start: i64,
     pub end: i64,
     pub recovery: bool,
+    pub row: i64,
+    pub part: usize,
     pub quality: String,
     pub partial_coverage: bool,
 }
@@ -91,15 +99,13 @@ pub(crate) struct Aggregate<'a> {
     partial: Total,
     unbucketed: Total,
     buckets: HashMap<String, (i64, Stats)>,
-    scopes: BTreeMap<i64, (&'a Scope, String, Stats)>,
-    // The .NET result enumerates comparison names in first-observed order.
-    by_name: HashMap<String, usize>,
-    comparisons: Vec<(String, Stats)>,
+    scopes: BTreeMap<i64, (&'a Scope, String, Rank, Stats)>,
+    comparisons: HashMap<String, (Rank, Stats)>,
     pub matched: HashSet<i64>,
     pub earliest: Option<i64>,
     last_label: Option<(i64, String)>,
     count: u64,
-    records: Vec<Value>,
+    records: Vec<(Rank, Value)>,
 }
 
 impl<'a> Aggregate<'a> {
@@ -119,8 +125,7 @@ impl<'a> Aggregate<'a> {
             unbucketed: Total::default(),
             buckets: HashMap::new(),
             scopes: BTreeMap::new(),
-            by_name: HashMap::new(),
-            comparisons: Vec::new(),
+            comparisons: HashMap::new(),
             matched: HashSet::new(),
             earliest: None,
             last_label: None,
@@ -131,6 +136,54 @@ impl<'a> Aggregate<'a> {
 
     pub fn named_probe(&self) -> bool {
         self.query.scope_name.is_some() && self.query.basis.starts_with("probe_urltest_")
+    }
+
+    fn scope(&mut self, scope: &'a Scope, name: &str, rank: Rank) -> &mut Stats {
+        let (_, saved, first, stats) = self
+            .scopes
+            .entry(scope.id)
+            .or_insert_with(|| (scope, name.into(), rank, Stats::default()));
+        if rank < *first {
+            *first = rank;
+            *saved = name.into();
+        }
+        stats
+    }
+
+    fn named(&mut self, name: &str, rank: Rank) -> &mut Stats {
+        if !self.comparisons.contains_key(name) {
+            self.comparisons
+                .insert(name.into(), (rank, Stats::default()));
+        }
+        let (first, stats) = self.comparisons.get_mut(name).unwrap();
+        *first = (*first).min(rank);
+        stats
+    }
+
+    pub fn merge(&mut self, piece: Piece, scopes: &'a HashMap<i64, Scope>) -> Result<()> {
+        self.overall.merge(&piece.amount);
+        self.count += piece.count;
+        if !piece.scopes.is_empty() {
+            let label = self.query.bucket.label(self.zone, piece.at)?;
+            let (first, stats) = self
+                .buckets
+                .entry(label)
+                .or_insert_with(|| (piece.at, Stats::default()));
+            *first = (*first).min(piece.at);
+            stats.merge(&piece.amount);
+        }
+        for part in piece.scopes {
+            self.scope(&scopes[&part.first.id], &part.name, part.first)
+                .merge(&part.amount);
+        }
+        for part in piece.names {
+            self.named(&part.name, part.first).merge(&part.amount);
+        }
+        for detail in piece.details {
+            self.records
+                .push((detail.rank, serde_json::from_str(detail.row.get())?));
+        }
+        Ok(())
     }
 
     pub fn add(&mut self, r: &Record<'a>, bytes: Bytes, snapshot: &Snapshot) -> Result<()> {
@@ -151,6 +204,13 @@ impl<'a> Aggregate<'a> {
             }
         }
         self.matched.insert(r.scope.id);
+        let rank = Rank {
+            start: std::cmp::Reverse(r.start),
+            id: r.scope.id,
+            kind: u8::from(r.recovery),
+            row: r.row,
+            part: r.part,
+        };
         let value = ValueSlice {
             bytes,
             snapshot,
@@ -162,9 +222,9 @@ impl<'a> Aggregate<'a> {
             {
                 let mut display = Display::default();
                 display.add(snapshot, bytes.size(), value.estimate.as_ref());
-                self.records.push(json!({"Basis":r.scope.basis,"ScopeId":r.scope.id,"Name":name,
+                self.records.push((rank,json!({"Basis":r.scope.basis,"ScopeId":r.scope.id,"Name":name,
                     "Start":iso(r.start)?, "End":iso(r.end)?, "Upload":bytes.up.to_string(),"Download":bytes.down.to_string(),
-                    "Quality":r.quality,"PartialCoverage":r.partial_coverage,"Display":display.output(r.scope.merge.as_deref())}));
+                    "Quality":r.quality,"PartialCoverage":r.partial_coverage,"Display":display.output(r.scope.merge.as_deref())})));
             }
             self.count += 1;
         }
@@ -173,20 +233,8 @@ impl<'a> Aggregate<'a> {
             return Ok(());
         }
         self.overall.add(&value, r.recovery);
-        self.scopes
-            .entry(r.scope.id)
-            .or_insert_with(|| (r.scope, name.into(), Stats::default()))
-            .2
-            .add(&value, r.recovery);
-        let index = if let Some(index) = self.by_name.get(name) {
-            *index
-        } else {
-            let i = self.comparisons.len();
-            self.comparisons.push((name.into(), Stats::default()));
-            self.by_name.insert(name.into(), i);
-            i
-        };
-        self.comparisons[index].1.add(&value, false);
+        self.scope(r.scope, name, rank).add(&value, r.recovery);
+        self.named(name, rank).add(&value, false);
         if self
             .last_label
             .as_ref()
@@ -208,7 +256,7 @@ impl<'a> Aggregate<'a> {
         Ok(())
     }
 
-    pub fn finish(self, gaps: Vec<Value>, display: bool, earliest: Option<String>) -> Value {
+    pub fn finish(mut self, gaps: Vec<Value>, display: bool, earliest: Option<String>) -> Value {
         let mut out = self.overall.output(None);
         out["Basis"] = json!(self.query.basis);
         out["PartialUpload"] = json!(self.partial.up.to_string());
@@ -216,7 +264,14 @@ impl<'a> Aggregate<'a> {
         out["UnbucketedUpload"] = json!(self.unbucketed.up.to_string());
         out["UnbucketedDownload"] = json!(self.unbucketed.down.to_string());
         out["RecordCount"] = json!(self.count);
-        out["Records"] = Value::Array(self.records);
+        self.records.sort_unstable_by_key(|(rank, _)| *rank);
+        out["Records"] = Value::Array(
+            self.records
+                .into_iter()
+                .take(self.query.page_size as usize)
+                .map(|(_, row)| row)
+                .collect(),
+        );
         out["Gaps"] = Value::Array(gaps);
         out["EarliestRecord"] = json!(earliest);
         out["DisplayMetadataEnabled"] = json!(display);
@@ -235,7 +290,7 @@ impl<'a> Aggregate<'a> {
         out["Scopes"] = Value::Array(
             self.scopes
                 .into_iter()
-                .map(|(id, (scope, name, stats))| {
+                .map(|(id, (scope, name, _, stats))| {
                     let mut row = stats.output(scope.merge.as_deref());
                     row["Name"] = json!(name);
                     row["ScopeId"] = json!(id);
@@ -243,10 +298,12 @@ impl<'a> Aggregate<'a> {
                 })
                 .collect(),
         );
+        let mut names: Vec<_> = self.comparisons.into_iter().collect();
+        names.sort_unstable_by_key(|(_, (rank, _))| *rank);
         out["ComparisonNodes"] = Value::Array(
-            self.comparisons
+            names
                 .into_iter()
-                .map(|(name, stats)| {
+                .map(|(name, (_, stats))| {
                     let mut row = stats.output(None);
                     row["Key"] = json!(name);
                     row["Name"] = json!(name);

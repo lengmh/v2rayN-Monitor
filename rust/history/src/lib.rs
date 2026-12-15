@@ -3,6 +3,7 @@
 mod aggregate;
 mod calendar;
 mod display;
+mod summary;
 
 use aggregate::{Aggregate, Bytes, Record};
 use anyhow::{Context, Result, ensure};
@@ -55,6 +56,10 @@ impl Reader {
     }
 
     pub fn query(&mut self, q: &Query) -> Result<Value> {
+        Ok(self.query_with_hits(q)?.0)
+    }
+
+    pub fn query_with_hits(&mut self, q: &Query) -> Result<(Value, usize)> {
         let tx = self.0.transaction()?;
         let version: i32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(matches!(version, 2 | 3), "expected a v2 or v3 scope ledger");
@@ -92,7 +97,25 @@ impl Reader {
             agg.matched
                 .extend(scopes.values().filter(|s| &s.name == name).map(|s| s.id));
         }
-        project(&tx, &scopes, &ids, tables == 2, &mut agg)?;
+        // The summary extension is optional. A failure reading it never
+        // suppresses raw ledger rows or hides errors from the raw query.
+        let plan = if version == 3 && tables == 2 {
+            summary::Plan::load(&tx, q, agg.start, agg.end, &scopes).unwrap_or_default()
+        } else {
+            summary::Plan::default()
+        };
+        let hits = plan.pieces.len();
+        project(
+            &tx,
+            &scopes,
+            &ids,
+            tables == 2,
+            &mut agg,
+            plan.windows.as_deref(),
+        )?;
+        for piece in plan.pieces {
+            agg.merge(piece, &scopes)?;
+        }
         let gaps = read_gaps(&tx, &ids, &agg, q.scope_name.is_some())?;
         let earliest = if agg.named_probe() {
             agg.earliest.map(iso).transpose()?
@@ -109,7 +132,7 @@ impl Reader {
             None
         };
         tx.commit()?;
-        Ok(agg.finish(gaps, tables == 2, earliest))
+        Ok((agg.finish(gaps, tables == 2, earliest), hits))
     }
 }
 
@@ -183,6 +206,7 @@ fn project<'a>(
     ids: &str,
     display: bool,
     agg: &mut Aggregate<'a>,
+    windows: Option<&str>,
 ) -> Result<()> {
     let (fields, join, order) = if display {
         (
@@ -194,11 +218,19 @@ fn project<'a>(
     } else {
         ("NULL,NULL,NULL", "", "")
     };
+    // Drive one index range seek per contiguous uncovered interval. Keep
+    // recovery intervals outside this join: they may cross any number of days.
+    let minutes = if windows.is_some() {
+        "json_each(?6) w CROSS JOIN scope_minutes
+         WHERE start_ticks>=json_extract(w.value,'$[0]') AND start_ticks<json_extract(w.value,'$[1]')"
+    } else {
+        "scope_minutes WHERE start_ticks>=?4 AND start_ticks<?5"
+    };
     let sql = format!(
         "WITH traffic AS (
         SELECT start_ticks,start_ticks+{minute} end_ticks,scope_id,upload,download,0 kind,0 row_id,
             CASE WHEN synthetic=1 THEN 'synthetic' WHEN approximate=1 THEN 'approximate' ELSE 'measured' END quality
-        FROM scope_minutes WHERE start_ticks>=?4 AND start_ticks<?5 AND scope_id IN (SELECT value FROM json_each(?3))
+        FROM {minutes} AND scope_id IN (SELECT value FROM json_each(?3))
         UNION ALL
         SELECT start_ticks,end_ticks,scope_id,upload,download,1,id,
             CASE WHEN start_ticks>=?1 AND end_ticks<=?2 THEN 'recovered-contained' ELSE 'recovered-partial' END
@@ -221,7 +253,10 @@ fn project<'a>(
     } else {
         (agg.start, agg.end)
     };
-    let mut rows = statement.query(params![agg.start, agg.end, ids, lo, hi])?;
+    let mut rows = match windows {
+        Some(w) => statement.query(params![agg.start, agg.end, ids, lo, hi, w])?,
+        None => statement.query(params![agg.start, agg.end, ids, lo, hi])?,
+    };
     let mut pending: Option<Pending> = None;
     let mut snapshots = HashMap::<String, Snapshot>::new();
     while let Some(row) = rows.next()? {
@@ -240,6 +275,8 @@ fn project<'a>(
                 start: key.0,
                 end: row.get(1)?,
                 recovery: key.2,
+                row: key.3,
+                part: 0,
                 quality: row.get(7)?,
                 partial_coverage: row.get(8)?,
             };
@@ -250,7 +287,6 @@ fn project<'a>(
                     up: row.get::<_, i64>(3)?.try_into()?,
                     down: row.get::<_, i64>(4)?.try_into()?,
                 },
-                has_parts: false,
             });
         }
         if let Some(text) = row.get_ref(9)?.as_str_or_null()? {
@@ -266,8 +302,8 @@ fn project<'a>(
             };
             let current = pending.as_mut().context("missing source row")?;
             current.remaining.subtract(part)?;
-            current.has_parts = true;
             agg.add(&current.record, part, snapshot)?;
+            current.record.part += 1;
         }
     }
     if let Some(previous) = pending {
@@ -280,12 +316,11 @@ struct Pending<'a> {
     key: (i64, i64, bool, i64),
     record: Record<'a>,
     remaining: Bytes,
-    has_parts: bool,
 }
 
 impl<'a> Pending<'a> {
     fn finish(self, agg: &mut Aggregate<'a>) -> Result<()> {
-        if !self.has_parts || self.remaining.up != 0 || self.remaining.down != 0 {
+        if self.record.part == 0 || self.remaining.up != 0 || self.remaining.down != 0 {
             agg.add(&self.record, self.remaining, &self.record.scope.fallback)?;
         }
         Ok(())

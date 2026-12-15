@@ -3,8 +3,8 @@ use chrono::{DateTime, Datelike, Days, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
 
-const EPOCH: i64 = 621_355_968_000_000_000;
-const SECOND: i64 = 10_000_000;
+pub(crate) const EPOCH: i64 = 621_355_968_000_000_000;
+pub(crate) const SECOND: i64 = 10_000_000;
 pub const MINUTE: i64 = SECOND * 60;
 pub const MAX_TICKS: i64 = 3_155_378_975_999_999_999;
 

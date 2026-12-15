@@ -97,19 +97,41 @@ pub(crate) struct Display {
 }
 
 impl Display {
-    pub fn add(&mut self, snapshot: &Snapshot, bytes: u128, estimate: Option<&BigUint>) {
+    fn observe(&mut self, name: &Option<String>, rate: &Option<String>) {
         if !self.seen {
-            self.name = snapshot.original_name.clone();
-            self.rate = snapshot.rate.clone();
+            self.name = name.clone();
+            self.rate = rate.clone();
             self.seen = true;
         } else {
-            if self.name != snapshot.original_name {
+            if &self.name != name {
                 self.name = None;
             }
-            if self.rate != snapshot.rate {
+            if &self.rate != rate {
                 self.rate = None;
             }
         }
+    }
+
+    pub fn merge(&mut self, state: &crate::summary::State) {
+        if state.seen {
+            self.observe(&state.name, &state.rate);
+            if state.mixed_name {
+                self.name = None;
+            }
+            if state.mixed_rate {
+                self.rate = None;
+            }
+        }
+        self.groups.extend(state.groups.iter().cloned());
+        self.covered += state.covered;
+        self.unknown += state.unknown;
+        if state.has_estimate {
+            *self.units.get_or_insert_default() += &state.units;
+        }
+    }
+
+    pub fn add(&mut self, snapshot: &Snapshot, bytes: u128, estimate: Option<&BigUint>) {
+        self.observe(&snapshot.original_name, &snapshot.rate);
         if let Some(group) = &snapshot.group_label
             && !self.groups.contains(group)
         {
