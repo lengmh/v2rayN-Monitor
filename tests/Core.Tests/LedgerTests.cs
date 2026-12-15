@@ -1260,6 +1260,33 @@ public sealed class LedgerTests : IDisposable
     }
 
     [Fact]
+    public void ShortScopeWindowKeepsOverlappingRecoveryEvidenceAndMinutePartOrder()
+    {
+        using var ledger = ScopeLedger.CreateNew(Database, includeProbes: true, includeDisplayMetadata: true);
+        var before = Member() with { CapturedName = new("Synthetic Z 2x") };
+        var after = Member() with { CapturedName = new("Synthetic A 0.5x") };
+        foreach (var second in new[] { 0, 1, 61, 62, 63, 64 })
+            ledger.Accept(Batch(second, new ScopeReading(second < 63 ? before : after, second, 0)));
+        // Include a stored kind=1 part that starts before midnight and ends just after.
+        RunSql("""
+            INSERT INTO ui_display_records(entity_key,kind,start_ticks,end_ticks,snapshot,upload,download)
+            SELECT 'scope:'||u.scope_id,1,u.start_ticks,u.end_ticks,
+                (SELECT snapshot FROM ui_display_records WHERE kind=0 ORDER BY rowid LIMIT 1),
+                u.upload,u.download FROM scope_unallocated u;
+            """);
+        var query = new ScopeQuery("local_proxy", Epoch.AddMinutes(1), Epoch.AddDays(1), "UTC");
+        var result = ledger.Query(query);
+        Assert.Equal("3", result.Upload);
+        Assert.Equal("60", result.PartialUpload);
+        Assert.Equal(new[] { "Synthetic Z 2x", "Synthetic A 0.5x", "Synthetic member", "Synthetic Z 2x" },
+            result.Records.Select(x => x.Name).ToArray());
+        Assert.Equal("recovered-partial", result.Records[^1].Quality);
+        Assert.Equal("120", result.Records[^1].Display!.EstimatedBilledBytes);
+        var wide = ledger.Query(query with { End = query.Start.AddDays(10) });
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(wide), System.Text.Json.JsonSerializer.Serialize(result));
+    }
+
+    [Fact]
     public void LocalProxyBroadDisplayReadMatchesScopedReadsForHistoricalPartsAndPages()
     {
         using var ledger = ScopeLedger.CreateNew(Database, includeProbes: true, includeDisplayMetadata: true);

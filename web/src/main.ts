@@ -1670,10 +1670,10 @@ async function start(): Promise<void> {
     settings = initial;
     dateInZone(new Date(), settings.timeZoneId);
     el<HTMLInputElement>('v2rayn-path').value = settings.v2rayNPath || '';
+    const valid = zones.filter(zone => { try { dateInZone(new Date(), zone.id); return true; } catch { return false; } });
+    if (!valid.some(zone => zone.id === settings.timeZoneId)) valid.unshift({ id: settings.timeZoneId, name: settings.timeZoneId });
     for (const id of ['time-zone', 'import-zone']) {
       const select = el<HTMLSelectElement>(id); select.replaceChildren();
-      const valid = zones.filter(zone => { try { dateInZone(new Date(), zone.id); return true; } catch { return false; } });
-      if (!valid.some(zone => zone.id === settings.timeZoneId)) valid.unshift({ id: settings.timeZoneId, name: settings.timeZoneId });
       select.append(...valid.map(zone => { const option = element('option', `${zone.name} · ${zone.id}`); option.value = zone.id; return option; })); select.value = settings.timeZoneId;
     }
     ready = true; for (const id of writeControls) el<HTMLButtonElement>(id).disabled = false;

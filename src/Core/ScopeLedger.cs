@@ -453,7 +453,8 @@ public sealed partial class ScopeLedger : IDisposable
                         foreach (var id in directory.Keys)
                             entities.Add("scope:" + id.ToString(CultureInfo.InvariantCulture));
                         rawMetadata = display.ReadRaw(transaction, query.Start.UtcTicks, query.End.UtcTicks, entities, cancellationToken,
-                            scan: query.Basis == "local_proxy" && query.ScopeId is null && query.ScopeIds is null);
+                            scan: query.Basis == "local_proxy" && query.ScopeId is null && query.ScopeIds is null,
+                            boundMinutes: query.End - query.Start <= TimeSpan.FromDays(8));
                         metadataRowsRead += rawMetadata.Count;
                     }
                 }

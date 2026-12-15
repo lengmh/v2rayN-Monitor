@@ -31,3 +31,27 @@ test('empty chart slots remain unknown rather than fabricated zero', () => {
 test('too-dense chart is declined rather than silently truncating', () => { assert.equal(chartSlots([], periodRange('year', '2026-01-01', 'UTC'), 'hour', 'UTC'), undefined); assert.equal(shortLabel('2026-11-01T01:00-04:00', 'hour'), '01:00'); });
 
 test('repeated positive-offset DST hours retain UTC chronological order', () => { const range = dateRange('2026-10-25', '2026-10-25', 'Europe/Berlin'); const labels = chartSlots([], range, 'hour', 'Europe/Berlin').map(p => p.label); assert.equal(labels.length, 25); assert.ok(labels.indexOf('2026-10-25T02:00+02:00') < labels.indexOf('2026-10-25T02:00+01:00')); });
+
+test('cached boundaries and timestamps respect timezone changes and invalid dates', async () => {
+  const { timestamp, addDays } = await import('../src/lib/ranges.ts');
+  const date = '2026-11-01', iso = date + 'T00:00:00.000Z';
+  const ny = startOfDate(date, 'America/New_York');
+  assert.equal(ny, '2026-11-01T04:00:00.000Z');
+  assert.equal(startOfDate(date, 'UTC'), iso);
+  assert.equal(startOfDate(date, 'America/New_York'), ny);
+  const original = timestamp(iso, 'UTC');
+  assert.notEqual(timestamp(iso, 'Asia/Shanghai'), original);
+  assert.equal(timestamp(iso, 'UTC'), original);
+  for (let i = 0; i < 140; i++) startOfDate(addDays(date, i), 'UTC');
+  assert.equal(startOfDate(date, 'America/New_York'), ny);
+  assert.throws(() => startOfDate('2011-12-30', 'Pacific/Apia'));
+  assert.throws(() => startOfDate('2011-12-30', 'Pacific/Apia'));
+});
+
+test('hour chart keeps an extra measured label once and uses the last point for that label', () => {
+  const range = dateRange('2026-10-08', '2026-10-08', 'Asia/Shanghai');
+  const point = { label: '2026-10-08T01:30+08:00', upload: '5', download: '2' };
+  const slots = chartSlots([point, { ...point, upload: '10' }], range, 'hour', 'Asia/Shanghai');
+  assert.equal(slots.length, 25);
+  assert.equal(slots.find(x => x.label === point.label).point.upload, '10');
+});

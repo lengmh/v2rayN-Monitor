@@ -290,12 +290,14 @@ public sealed partial class ScopeLedger
             if (directory.Count != 0)
             {
                 var entities = JsonSerializer.Serialize(directory.Keys.Select(x => "scope:" + x.ToString(CultureInfo.InvariantCulture)).ToArray());
-                // The existing PK can bound each entity/kind. Preserve rowid part order exactly.
+                // Kind 0 joins minute rows by exact start. A recovered interval, however,
+                // can begin before the window. Keep those overlaps and the original part order.
                 using var cmd = Cmd(db, tx, """
                     SELECT entity_key,kind,start_ticks,end_ticks,snapshot,upload,download FROM ui_display_records
                     WHERE entity_key IN (SELECT value FROM json_each($entities)) AND kind=$kind
-                        AND start_ticks<$end AND end_ticks>$start ORDER BY rowid;
-                    """, ("$entities", entities), ("$kind", kind), ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks));
+                        AND start_ticks>=$lower AND start_ticks<$end AND end_ticks>$start ORDER BY rowid;
+                    """, ("$entities", entities), ("$kind", kind), ("$lower", kind == 0 ? query.Start.UtcTicks : long.MinValue),
+                    ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks));
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                 {

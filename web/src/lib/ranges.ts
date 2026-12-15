@@ -24,8 +24,14 @@ function calendarDate(key: string): Date {
 export function addDays(key: string, days: number): string {
   const date = calendarDate(key); date.setUTCDate(date.getUTCDate() + days); return date.toISOString().slice(0, 10);
 }
+// Chart drill-down validates the same consecutive dates on every refresh.
+// Cache only successful conversions. Keep both the date and zone in the key.
+const dateStarts = new Map<string, string>();
 /** First instant on a calendar date, including DST transitions at midnight. */
 export function startOfDate(key: string, timeZone: string): string {
+  const cacheKey = key + '|' + timeZone;
+  const cached = dateStarts.get(cacheKey);
+  if (cached !== undefined) return cached;
   const nominal = calendarDate(key).getTime();
   let low = nominal - 48 * 3600_000, high = nominal + 48 * 3600_000;
   while (low < high) {
@@ -33,7 +39,10 @@ export function startOfDate(key: string, timeZone: string): string {
     if (dateInZone(new Date(middle), timeZone) < key) low = middle + 1; else high = middle;
   }
   if (dateInZone(new Date(low), timeZone) !== key) throw new Error('所选时区不存在这个日期，请选择相邻日期。');
-  return new Date(low).toISOString();
+  const result = new Date(low).toISOString();
+  if (dateStarts.size >= 128) dateStarts.delete(dateStarts.keys().next().value!);
+  dateStarts.set(cacheKey, result);
+  return result;
 }
 export function dateRange(from: string, through: string, timeZone: string): Range {
   calendarDate(from); calendarDate(through);
@@ -59,9 +68,15 @@ export function shiftAnchor(period: Exclude<Period, 'custom'>, anchor: string, a
   if (period === 'month') date.setUTCMonth(date.getUTCMonth() + amount); else date.setUTCFullYear(date.getUTCFullYear() + amount);
   return date.toISOString().slice(0, 10);
 }
+let lastTimestamp: { zone: string; formatter: Intl.DateTimeFormat } | undefined;
 export function timestamp(value: string | null, timeZone: string): string {
   if (!value) return '尚无采样';
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return value;
-  return new Intl.DateTimeFormat('zh-CN', { timeZone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(date);
+  if (!lastTimestamp || lastTimestamp.zone !== timeZone) {
+    lastTimestamp = { zone: timeZone, formatter: new Intl.DateTimeFormat('zh-CN', {
+      timeZone, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+    }) };
+  }
+  return lastTimestamp.formatter.format(date);
 }

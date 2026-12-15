@@ -132,14 +132,32 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
         command.ExecuteNonQuery();
     }
 
+    // For short scope windows (day/week including DST), use both time bounds of the
+    // existing entity/kind/start index. Only minutes match by exact start. Keep all
+    // overlapping recoveries, and merge by insertion order for mixed-name minutes.
+    private const string WindowPartsSql = """
+        SELECT entity_key,kind,start_ticks,end_ticks,snapshot,upload,download FROM (
+            SELECT rowid AS ord,entity_key,kind,start_ticks,end_ticks,snapshot,upload,download
+            FROM ui_display_records
+            WHERE entity_key IN (SELECT value FROM json_each($entities))
+                AND kind=0 AND start_ticks>=$start AND start_ticks<$end AND end_ticks>$start
+            UNION ALL
+            SELECT rowid AS ord,entity_key,kind,start_ticks,end_ticks,snapshot,upload,download
+            FROM ui_display_records
+            WHERE entity_key IN (SELECT value FROM json_each($entities))
+                AND kind=1 AND start_ticks<$end AND end_ticks>$start
+        ) ORDER BY ord;
+        """;
+
     internal List<StoredPart> ReadRaw(SqliteTransaction? transaction, long start, long end,
-        IReadOnlyList<string>? entities = null, CancellationToken cancellationToken = default, bool scan = false)
+        IReadOnlyList<string>? entities = null, CancellationToken cancellationToken = default, bool scan = false,
+        bool boundMinutes = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (entities is { Count: 0 }) return [];
         // Preserve the original table-scan part order even when the entity index is used.
-        // Broad local-proxy queries avoid entity-index lookups followed by a rowid sort.
-        using var command = Command(transaction, $"""
+        // Wide local-proxy queries avoid entity-index lookups followed by a rowid sort.
+        using var command = Command(transaction, boundMinutes && entities is not null ? WindowPartsSql : $"""
             SELECT entity_key,kind,start_ticks,end_ticks,snapshot,upload,download FROM ui_display_records{(scan ? " NOT INDEXED" : "")}
             WHERE start_ticks<$end AND end_ticks>$start
             """ + (entities is null ? "" : " AND entity_key IN (SELECT value FROM json_each($entities))") + " ORDER BY rowid;",
