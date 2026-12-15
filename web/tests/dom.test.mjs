@@ -740,10 +740,39 @@ test('401 disables writes and asks to reopen tray', async t => {
   assert.equal(get('export-button').disabled, true); assert.equal(get('save-settings').disabled, true); assert.ok(get('session-alert').textContent.includes('托盘'));
 });
 test('settings save round-trips the data path and timezone', async t => {
-  const { get, change, submit, calls } = await fixture(t);
+  const { w, get, change, submit, calls } = await fixture(t);
+  w.document.querySelector('[data-view="settings"]').click();
+  await until(() => get('time-zone').querySelector('[value="Asia/Shanghai"]'));
   get('v2rayn-path').value = 'D:\\Synthetic'; change('time-zone', 'Asia/Shanghai'); submit('settings-form'); await until(() => get('settings-result').textContent.includes('设置已保存'));
   const saved = calls.filter(c => c.path === '/api/settings' && c.body).at(-1);
+  w.document.querySelector('[data-view="overview"]').click();
+  await until(() => calls.filter(c => c.path === '/api/history').at(-1).query.get('timeZoneId') === 'Asia/Shanghai');
   assert.equal(saved.body.v2rayNPath, 'D:\\Synthetic'); assert.equal(saved.body.timeZoneId, 'Asia/Shanghai'); assert.equal(calls.filter(c => c.path === '/api/history').at(-1).query.get('timeZoneId'), 'Asia/Shanghai');
+});
+test('dashboard skips the zone list and both forms share its lazy request and retry', async t => {
+  let finish;
+  const { w, get, calls } = await fixture(t, {
+    '/api/timezones': () => new Promise(resolve => { finish = resolve; })
+  });
+  const count = () => calls.filter(c => c.path === '/api/timezones').length;
+  const open = view => w.document.querySelector(`[data-view="${view}"]`).click();
+  assert.equal(count(), 0);
+  open('provider'); open('settings');
+  assert.equal(count(), 1);
+  assert.equal(get('import-zone').value, 'UTC');
+  finish(new Response('{}', { status: 503 }));
+  await until(() => get('time-zone').textContent.includes('重试'));
+  assert.equal(get('time-zone').value, 'UTC');
+  open('provider');
+  assert.equal(count(), 2);
+  finish(Response.json([{ id: 'Asia/Shanghai', name: '中国' }, { id: 'bad/zone', name: 'invalid' }]));
+  await until(() => get('import-zone').querySelector('[value="Asia/Shanghai"]'));
+  open('settings');
+  assert.equal(count(), 2);
+  for (const id of ['time-zone', 'import-zone']) {
+    assert.equal(get(id).value, 'UTC');
+    assert.equal(get(id).options.length, 2);
+  }
 });
 // Synthetic capability responses; no installed core, real directory or ledger is inspected.
 const coreCapabilities = {

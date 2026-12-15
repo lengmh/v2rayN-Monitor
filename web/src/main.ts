@@ -1236,6 +1236,7 @@ function navigate(view: string): void {
     el<HTMLButtonElement>('export-button').disabled = expired || !ready;
   }
   if (!statisticsVisible()) { refreshController?.abort(); refreshController = null; setHistoryBusy(false); nodesController?.abort(); nodesController = null; }
+  if (ready && !statisticsVisible()) void loadTimeZones();
   if (ready) void refresh(true, true);
   if (view === 'provider' && ready) void loadBatches();
 }
@@ -1661,24 +1662,52 @@ document.addEventListener('visibilitychange', () => {
   else if (!expired && range) { scheduleRefresh(); void refresh(true, true); }
 });
 
+type TimeZoneOption = { id: string; name: string };
+let zoneListState: 'idle' | 'loading' | 'loaded' = 'idle';
+
+function populateTimeZones(zones: TimeZoneOption[], notice?: string): void {
+  for (const id of ['time-zone', 'import-zone']) {
+    const select = el<HTMLSelectElement>(id);
+    const selected = select.value || settings.timeZoneId;
+    const options = zones.map(zone => new Option(`${zone.name} · ${zone.id}`, zone.id));
+    if (!zones.some(zone => zone.id === selected)) options.unshift(new Option(selected, selected));
+    if (notice) options.push(Object.assign(new Option(notice, ''), { disabled: true }));
+    select.replaceChildren(...options);
+    select.value = selected;
+  }
+}
+
+// The dashboard only needs the saved zone. Enumerating all system zones can
+// take longer than the first history query, so defer it to the two editors.
+async function loadTimeZones(): Promise<void> {
+  if (expired || zoneListState !== 'idle') return;
+  zoneListState = 'loading';
+  populateTimeZones([], '正在加载其他时区…');
+  try {
+    const zones = await api<TimeZoneOption[]>('/api/timezones');
+    if (expired) return;
+    const valid = zones.filter(zone => { try { dateInZone(new Date(), zone.id); return true; } catch { return false; } });
+    populateTimeZones(valid);
+    zoneListState = 'loaded';
+  } catch {
+    zoneListState = 'idle';
+    if (!expired) populateTimeZones([], '时区列表加载失败，重新进入此页重试');
+  }
+}
+
 async function start(): Promise<void> {
   // A launch credential is used once, kept out of storage, and removed before any async work.
   const token = location.hash.slice(1); history.replaceState(null, '', location.pathname + location.search);
   try {
     if (token) await post('/api/session', { token });
-    const [initial, zones] = await Promise.all([api<Settings>('/api/settings'), api<{ id: string; name: string }[]>('/api/timezones')]);
-    settings = initial;
+    settings = await api<Settings>('/api/settings');
     dateInZone(new Date(), settings.timeZoneId);
     el<HTMLInputElement>('v2rayn-path').value = settings.v2rayNPath || '';
-    const valid = zones.filter(zone => { try { dateInZone(new Date(), zone.id); return true; } catch { return false; } });
-    if (!valid.some(zone => zone.id === settings.timeZoneId)) valid.unshift({ id: settings.timeZoneId, name: settings.timeZoneId });
-    for (const id of ['time-zone', 'import-zone']) {
-      const select = el<HTMLSelectElement>(id); select.replaceChildren();
-      select.append(...valid.map(zone => { const option = element('option', `${zone.name} · ${zone.id}`); option.value = zone.id; return option; })); select.value = settings.timeZoneId;
-    }
+    populateTimeZones([]);
     ready = true; for (const id of writeControls) el<HTMLButtonElement>(id).disabled = false;
     updateCoreControls();
     updateProviderControls();
+    if (!statisticsVisible()) void loadTimeZones();
     anchor = dateInZone(new Date(), settings.timeZoneId); updateRange(); show('demo-notice', settings.demo); show('demo-controls', settings.demo);
     scheduleRefresh(); await refresh(true, true);
     await loadSources();
