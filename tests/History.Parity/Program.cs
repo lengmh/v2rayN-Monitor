@@ -8,8 +8,8 @@ using Microsoft.Data.Sqlite;
 using V2rayNMonitor.Core;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] != "--bench")
-    throw new ArgumentException("Expected path to monitor-history and optional --bench");
+if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak"))
+    throw new ArgumentException("Expected path to monitor-history and optional --bench or --soak");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
 var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCulture);
@@ -69,7 +69,13 @@ try
     Console.WriteLine($"PASS: {checks} full ScopeHistory comparisons, v2/v3 with and without display snapshots.");
     CheckSummaries(root.FullName, binary);
     CheckDictionary(root.FullName, binary);
-    if (args.Length == 2)
+    WriteReplay.Run(root.FullName, args.Length == 2 && args[1] == "--soak", (path, reference, query) =>
+    {
+        using var reader = StartReader(binary, path);
+        Compare(reference, reader, query, 1);
+        Finish(reader);
+    });
+    if (args.Length == 2 && args[1] == "--bench")
     {
         var path = Path.Combine(root.FullName, "synthetic-bench.db");
         var end = DateTimeOffset.Parse("2025-12-31T16:00:00Z", CultureInfo.InvariantCulture);
