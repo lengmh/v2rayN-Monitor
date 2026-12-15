@@ -4,7 +4,7 @@ use crate::{
     display::{Display, Snapshot},
     summary::{Amount, Piece, Rank, day_start},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono_tz::Tz;
 use num_bigint::BigUint;
 use serde_json::{Value, json};
@@ -206,6 +206,39 @@ impl<'a> Aggregate<'a> {
     }
 
     pub fn merge(&mut self, piece: Piece, scopes: &'a HashMap<i64, Scope>) -> Result<()> {
+        if self.query.filtered() {
+            for part in piece.scopes {
+                let Some(scope) = scopes.get(&part.first.id) else {
+                    continue;
+                };
+                if self
+                    .query
+                    .scope_name
+                    .as_ref()
+                    .is_some_and(|n| n != &part.name)
+                {
+                    continue;
+                }
+                let count = part.count.context("missing per-scope count")?;
+                self.matched.insert(scope.id);
+                self.overall.merge(&part.amount);
+                self.count += count;
+                if let Details::Count(counts) = &mut self.details {
+                    *counts.entry(piece.day).or_default() += count;
+                }
+                self.scope(scope, &part.name, part.first)
+                    .merge(&part.amount);
+                self.named(&part.name, part.first).merge(&part.amount);
+                let label = self.query.bucket.label(self.zone, piece.at)?;
+                let (first, stats) = self
+                    .buckets
+                    .entry(label)
+                    .or_insert_with(|| (piece.at, Stats::default()));
+                *first = (*first).min(piece.at);
+                stats.merge(&part.amount);
+            }
+            return Ok(());
+        }
         self.overall.merge(&piece.amount);
         self.count += piece.count;
         if let Details::Count(counts) = &mut self.details {

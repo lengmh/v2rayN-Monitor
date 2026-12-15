@@ -11,7 +11,7 @@ namespace V2rayNMonitor.Core;
 public sealed partial class ScopeLedger
 {
     // Optional derived state. Normal opening never creates it; raw minutes remain authoritative.
-    internal sealed class HistoricalSummaries(string path, TimeProvider time) : IDisposable
+    internal sealed class HistoricalSummaries(string path, TimeProvider time, bool persisted) : IDisposable
     {
         private const long Day = TimeSpan.TicksPerDay, Offset = 8 * TimeSpan.TicksPerHour;
         private const string Rule = "daily-v1|Asia/Shanghai|UTC+08-after-1992|exact-display-state|nonzero-top50";
@@ -19,14 +19,20 @@ public sealed partial class ScopeLedger
         private readonly CancellationTokenSource stopping = new();
         private readonly object workGate = new();
         private Task worker = Task.CompletedTask;
+        // One recent month, capped by the size of the serialized source.
+        // A hit still requires a current revision and a newly verified digest.
+        private sealed record Decoded(string Hash, Piece Value);
+        private volatile Dictionary<long, Decoded>? recent;
         private BuildRequest? pending;
         private bool running, disposed;
-        internal sealed record BuildRequest(long[] Days, long[] ForceDays);
-        private sealed record Rank(long Start, long Id, int Kind, long Row, int Part) : IComparable<Rank>
+        internal sealed class BuildRequest
         {
-            public int CompareTo(Rank? other)
+            internal readonly Dictionary<long, (long Revision, string Payload, string Hash)> Days = [];
+        }
+        private readonly record struct Rank(long Start, long Id, int Kind, long Row, int Part) : IComparable<Rank>
+        {
+            public int CompareTo(Rank other)
             {
-                if (other is null) return -1;
                 var c = other.Start.CompareTo(Start); if (c != 0) return c;
                 c = Id.CompareTo(other.Id); if (c != 0) return c;
                 c = Kind.CompareTo(other.Kind); if (c != 0) return c;
@@ -35,12 +41,12 @@ public sealed partial class ScopeLedger
         }
         private sealed record Detail(Rank Rank, ScopeTrafficRow Row);
         private sealed record ScopePart(long Id, string Name, string Up, string Down,
-            TrafficDisplayStore.Summary.State Display, string? Merge, Rank First, Rank Last);
+            TrafficDisplayStore.Summary.State Display, string? Merge, Rank First, Rank Last, long? Count = null);
         private sealed record NamedPart(string Name, string Up, string Down,
             TrafficDisplayStore.Summary.State Display, Rank First);
         private sealed record Piece(long Day, long At, string Up, string Down, long Count,
             TrafficDisplayStore.Summary.State Display, ScopePart[] Scopes, NamedPart[] Names, Detail[] Details);
-        private sealed record Raw(StoredTraffic Traffic, long Row);
+        private readonly record struct Raw(StoredTraffic Traffic, long Row);
         private sealed record Chunk(List<Raw> Rows, Dictionary<long, StoredScope> Directory,
             List<TrafficDisplayStore.StoredPart> Metadata);
         private sealed record Entry(long Day, long Revision, long? StoredRevision, string? Rule, string? Payload, string? Hash);
@@ -59,6 +65,7 @@ public sealed partial class ScopeLedger
             public string Name = name;
             public Rank First = rank, Last = rank;
             public string? Merge = merge;
+            public long Count;
             public void Order(string value, Rank first, Rank last, string? key)
             {
                 if (first.CompareTo(First) < 0) { First = first; Name = value; }
@@ -77,7 +84,7 @@ public sealed partial class ScopeLedger
             public readonly Amount Total = new(), Recovered = new();
             public readonly TrafficDisplayStore.Summary Display = new();
         }
-        private sealed class Aggregate(ScopeQuery query, Dictionary<long, long>? counts = null)
+        private sealed class Aggregate(ScopeQuery query, Dictionary<long, long>? counts = null, bool minutesOnly = false)
         {
             public readonly Amount Total = new(), Recovered = new(), Partial = new(), Unbucketed = new();
             public readonly TrafficDisplayStore.Summary Display = new();
@@ -86,6 +93,8 @@ public sealed partial class ScopeLedger
             public readonly Dictionary<string, BucketSum> Series = new(StringComparer.Ordinal);
             public readonly List<Detail> Details = [];
             public long Count;
+            public readonly HashSet<long> Matched = [];
+            private long earliest = long.MaxValue;
             private string Label(long ticks) => Ledger.BucketLabel(new(ticks, TimeSpan.Zero), Zone, query.Bucket);
             public ScopeSum Scope(long id, string name, Rank first, Rank last, string? merge)
             {
@@ -104,6 +113,25 @@ public sealed partial class ScopeLedger
                 if (!Series.TryGetValue(label, out var sum)) Series.Add(label, sum = new(at));
                 sum.At = Math.Min(sum.At, at); return sum;
             }
+            // A uniform captured name allows the per-scope breakdown to supply
+            // both the scope and comparison totals. Mixed days use raw facts.
+            public void AddSelected(Piece piece, HashSet<long>? ids)
+            {
+                foreach (var p in piece.Scopes)
+                {
+                    if (ids is not null && !ids.Contains(p.Id) || query.ScopeName is not null && query.ScopeName != p.Name) continue;
+                    var count = p.Count!.Value;
+                    Matched.Add(p.Id);
+                    Total.Add(p.Up, p.Down); Display.Merge(p.Display); Count += count;
+                    var sum = Scope(p.Id, p.Name, p.First, p.Last, p.Merge);
+                    sum.Total.Add(p.Up, p.Down); sum.Display.Merge(p.Display);
+                    var named = Name(p.Name, p.First);
+                    named.Total.Add(p.Up, p.Down); named.Display.Merge(p.Display);
+                    var bucket = Bucket(piece.At);
+                    bucket.Total.Add(p.Up, p.Down); bucket.Display.Merge(p.Display);
+                    counts![piece.Day] = counts.GetValueOrDefault(piece.Day) + count;
+                }
+            }
             public void Add(Piece piece)
             {
                 Total.Add(piece.Up, piece.Down); Display.Merge(piece.Display); Count += piece.Count;
@@ -120,7 +148,15 @@ public sealed partial class ScopeLedger
                 {
                     var bucket = Bucket(piece.At); bucket.Total.Add(piece.Up, piece.Down); bucket.Display.Merge(piece.Display);
                 }
-                if (counts is null) Details.AddRange(piece.Details);
+                if (counts is null)
+                {
+                    Details.AddRange(piece.Details);
+                    if (Details.Count > query.PageSize)
+                    {
+                        Details.Sort((a, b) => a.Rank.CompareTo(b.Rank));
+                        Details.RemoveRange(query.PageSize, Details.Count - query.PageSize);
+                    }
+                }
                 else counts[piece.Day] = counts.GetValueOrDefault(piece.Day) + piece.Count;
             }
             public void Add(Raw raw, ScopeProjection projection, TrafficDisplayStore.ValueSlice value, int part)
@@ -128,6 +164,11 @@ public sealed partial class ScopeLedger
                 var r = raw.Traffic;
                 var rank = new Rank(r.Start, r.ScopeId, r.Kind, raw.Row, part);
                 var name = value.Display.OriginalName ?? projection.Name;
+                if (query.ScopeName is not null)
+                {
+                    if (query.ScopeName != name) return;
+                    Matched.Add(r.ScopeId);
+                }
                 var up = value.Upload; var down = value.Download;
                 if (up != 0 || down != 0)
                 {
@@ -145,7 +186,9 @@ public sealed partial class ScopeLedger
                 Total.Add(up, down); Display.Add(value.Display);
                 var scope = Scope(r.ScopeId, name, rank, rank, value.Display.MergeKey);
                 scope.Total.Add(up, down); scope.Display.Add(value.Display);
+                if (up != 0 || down != 0) scope.Count++;
                 var named = Name(name, rank); named.Total.Add(up, down); named.Display.Add(value.Display);
+                if (minutesOnly) { earliest = Math.Min(earliest, r.Start); return; }
                 if (recovery) { Recovered.Add(up, down); scope.Recovered.Add(up, down); }
                 if (recovery && Label(r.Start) != Label(r.End - 1)) { Unbucketed.Add(up, down); return; }
                 var bucket = Bucket(r.Start); bucket.Total.Add(up, down); bucket.Display.Add(value.Display);
@@ -153,12 +196,17 @@ public sealed partial class ScopeLedger
             }
             public Piece Save(long day)
             {
-                return new(day, Series.Count == 0 ? day : Series.Values.Min(x => x.At), Total.U, Total.D, Count,
+                return new(day, earliest == long.MaxValue ? day : earliest, Total.U, Total.D, Count,
                     Display.Save(), Scopes.Select(x => new ScopePart(x.Key, x.Value.Name, x.Value.Total.U, x.Value.Total.D,
-                        x.Value.Display.Save(), x.Value.Merge, x.Value.First, x.Value.Last)).ToArray(),
+                        x.Value.Display.Save(), x.Value.Merge, x.Value.First, x.Value.Last, x.Value.Count)).ToArray(),
                     Names.Select(x => new NamedPart(x.Key, x.Value.Total.U, x.Value.Total.D, x.Value.Display.Save(), x.Value.First)).ToArray(),
                     Details.OrderBy(x => x.Rank).Take(50).ToArray());
             }
+            // Callers can own mutable group arrays. Never expose one backed
+            // by a decoded day that another request might still use.
+            private static ScopeTrafficRow CopyDetail(ScopeTrafficRow row) =>
+                row.Display is { Groups.Count: > 0 } display
+                    ? row with { Display = display with { Groups = display.Groups.ToArray() } } : row;
             public ScopeHistory Finish(List<ScopeGap> gaps, bool metadata)
             {
                 return new(query.Basis, Total.U, Total.D, Recovered.U, Recovered.D, Partial.U, Partial.D, Unbucketed.U, Unbucketed.D,
@@ -166,7 +214,7 @@ public sealed partial class ScopeLedger
                         x.Value.Recovered.U, x.Value.Recovered.D) { Display = x.Value.Display.Result() }).ToArray(),
                     Scopes.OrderBy(x => x.Key).Select(x => new ScopeTotal(x.Key, x.Value.Name, x.Value.Total.U, x.Value.Total.D,
                         x.Value.Recovered.U, x.Value.Recovered.D) { Display = x.Value.Display.Result(x.Value.Merge) }).ToArray(),
-                    Details.OrderBy(x => x.Rank).Take(query.PageSize).Select(x => x.Row).ToArray(), Count, gaps)
+                    Details.OrderBy(x => x.Rank).Take(query.PageSize).Select(x => CopyDetail(x.Row)).ToArray(), Count, gaps)
                 {
                     Display = Display.Result(), DisplayMetadataEnabled = metadata,
                     ComparisonNodes = Names.OrderBy(x => x.Value.First).Select(x => new NodeTotal(x.Key, x.Key,
@@ -255,19 +303,20 @@ public sealed partial class ScopeLedger
 
         private static bool Eligible(ScopeQuery q)
         {
-            if (q.Basis != "local_proxy" || q.TimeZoneId != Zone.Id || q.ScopeId is not null || q.ScopeIds is not null ||
-                q.ScopeName is not null || !q.NonZeroRecords || q.Page < 0 || q.PageSize is < 1 or > 50 || q.Start.Year is < 1992 or >= 9999 || q.End <= q.Start) return false;
+            if (q.Basis != "local_proxy" || q.TimeZoneId != Zone.Id || q.ScopeId is <= 0 || !q.NonZeroRecords ||
+                q.Page < 0 || q.PageSize is < 1 or > 50 || q.Start.Year is < 1992 or >= 9999 || q.End <= q.Start) return false;
             var start = TimeZoneInfo.ConvertTime(q.Start, Zone).DateTime;
             var end = TimeZoneInfo.ConvertTime(q.End, Zone).DateTime;
             if (start.TimeOfDay != TimeSpan.Zero || start.Day != 1) return false;
             return q.Bucket == "day" && end == start.AddMonths(1) ||
                 q.Bucket == "month" && start.Month == 1 && end == start.AddYears(1);
         }
-        private static ScopeQuery Daily(long day) => new("local_proxy", new(day, TimeSpan.Zero), new(day + Day, TimeSpan.Zero), Zone.Id, "day") { NonZeroRecords = true };
         private static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
-        private static Piece? Valid(Entry entry)
+        private static Piece? Valid(Entry entry, Dictionary<long, Decoded>? previous)
         {
-            if (entry.Rule != Rule || entry.StoredRevision != entry.Revision || entry.Payload is null || entry.Hash != Hash(entry.Payload)) return null;
+            if (entry.Revision <= 0 || entry.Rule != Rule || entry.StoredRevision != entry.Revision || entry.Payload is null || entry.Hash != Hash(entry.Payload)) return null;
+            if (previous is not null && previous.TryGetValue(entry.Day, out var saved) && saved.Hash == entry.Hash)
+                return saved.Value;
             try
             {
                 var piece = JsonSerializer.Deserialize<Piece>(entry.Payload);
@@ -276,26 +325,98 @@ public sealed partial class ScopeLedger
             }
             catch (JsonException) { return null; }
         }
-        private static List<Entry> Entries(SqliteConnection db, SqliteTransaction tx, long start, long end, CancellationToken cancellationToken)
+        private List<Entry> Entries(SqliteConnection db, SqliteTransaction tx, long start, long end, CancellationToken cancellationToken)
         {
             // A missing revision row is not evidence of an empty date. A bounded
             // calendar (one year at most) lets SQLite seek only absent days.
-            using var c = Cmd(db, tx, """
+            const string calendar = """
                 WITH RECURSIVE dates(day) AS (
                     SELECT $start UNION ALL SELECT day+$step FROM dates WHERE day+$step<$end
                 )
+                """;
+            const string cached = """
                 SELECT dates.day,coalesce(d.revision,0),c.revision,c.rule,c.payload,c.sha256
                 FROM dates LEFT JOIN history_summary_days d ON d.day=dates.day
                 LEFT JOIN history_summary_cache c ON c.day=d.day
-                WHERE d.day IS NOT NULL OR EXISTS (
-                    SELECT 1 FROM scope_minutes WHERE start_ticks>=dates.day AND start_ticks<dates.day+$step
-                ) ORDER BY dates.day DESC;
-                """, ("$start", start), ("$end", end), ("$step", Day));
+                WHERE d.day IS NOT NULL OR
+                """;
+            const string uncached = "SELECT day,0,NULL,NULL,NULL,NULL FROM dates WHERE";
+            const string minutes = """
+                EXISTS (SELECT 1 FROM scope_minutes WHERE start_ticks>=dates.day AND start_ticks<dates.day+$step)
+                ORDER BY dates.day DESC;
+                """;
+            using var c = Cmd(db, tx, $"{calendar} {(persisted ? cached : uncached)} {minutes}",
+                ("$start", start), ("$end", end), ("$step", Day));
             using var r = c.ExecuteReader(); var rows = new List<Entry>();
             while (r.Read()) { cancellationToken.ThrowIfCancellationRequested(); rows.Add(new(r.GetInt64(0), r.GetInt64(1), r.IsDBNull(2) ? null : r.GetInt64(2),
                 r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5))); }
             return rows;
         }
+        // Stream one source minute and its ordered evidence at a time. Only
+        // the first 50 details and the daily aggregates survive the scan.
+        private static Piece ScanDay(SqliteConnection db, SqliteTransaction tx, long day, ScopeQuery query,
+            bool pooled, ref long traffic, ref long displayRows, CancellationToken cancellationToken)
+        {
+            var part = new Aggregate(query, minutesOnly: true);
+            var directory = new Dictionary<long, StoredScope>();
+            var projections = new Dictionary<long, ScopeProjection>();
+            var snapshots = new Dictionary<string, TrafficDisplayStore.Snapshot>(StringComparer.Ordinal);
+            var rates = new Dictionary<string, BigInteger>(StringComparer.Ordinal);
+            List<TrafficDisplayStore.Part> values = [];
+            using var cmd = Cmd(db, tx, $"""
+                WITH coverage AS MATERIALIZED (
+                    SELECT scope_id,start_ticks,end_ticks FROM scope_gaps WHERE reason='uncollected_outbounds'
+                )
+                SELECT m.start_ticks,m.scope_id,m.upload,m.download,m.synthetic,m.approximate,
+                    EXISTS(SELECT 1 FROM coverage g WHERE g.scope_id=m.scope_id
+                        AND g.start_ticks<m.start_ticks+600000000 AND g.end_ticks>m.start_ticks),
+                    s.basis,s.name,s.node_key,s.outbound_tag,d.rowid,
+                    {(pooled ? "(SELECT value FROM ui_snapshot_pool WHERE id=d.snapshot)" : "d.snapshot")},d.upload,d.download
+                FROM scope_minutes m JOIN measurement_scopes s ON s.scope_id=m.scope_id
+                LEFT JOIN ui_display_records d ON d.entity_key='scope:'||m.scope_id AND d.kind=0
+                    AND d.start_ticks=m.start_ticks AND d.end_ticks=m.start_ticks+600000000
+                WHERE s.basis IN ('actual_member','legacy_proxy') AND m.start_ticks>=$start AND m.start_ticks<$end
+                    AND ($id IS NULL OR m.scope_id=$id)
+                    AND ($ids IS NULL OR m.scope_id IN (SELECT value FROM json_each($ids)))
+                ORDER BY m.start_ticks DESC,m.scope_id,d.rowid;
+                """, ("$start", day), ("$end", day + Day), ("$id", query.ScopeId),
+                ("$ids", query.ScopeIds is null ? null : JsonSerializer.Serialize(query.ScopeIds)));
+            using var reader = cmd.ExecuteReader();
+            var more = reader.Read();
+            while (more)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var at = reader.GetInt64(0); var id = reader.GetInt64(1);
+                if (!directory.ContainsKey(id))
+                    directory.Add(id, new(reader.GetString(7), reader.GetString(8),
+                        reader.IsDBNull(9) ? null : reader.GetString(9), reader.IsDBNull(10) ? null : reader.GetString(10)));
+                var scope = Projection(id, directory, projections);
+                var row = new StoredTraffic(at, at + Minute, id, reader.GetInt64(2), reader.GetInt64(3),
+                    reader.GetBoolean(4) ? "synthetic" : reader.GetBoolean(5) ? "approximate" : "measured",
+                    0, reader.GetBoolean(6));
+                traffic++;
+                values.Clear();
+                do
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!reader.IsDBNull(11))
+                    {
+                        var json = reader.GetString(12);
+                        if (!snapshots.TryGetValue(json, out var snapshot))
+                            snapshots.Add(json, snapshot = JsonSerializer.Deserialize<TrafficDisplayStore.Snapshot>(json)
+                                ?? throw new InvalidOperationException("Invalid stored display snapshot."));
+                        values.Add(new(snapshot, reader.GetInt64(13), reader.GetInt64(14)));
+                        displayRows++;
+                    }
+                    more = reader.Read();
+                } while (more && reader.GetInt64(0) == at && reader.GetInt64(1) == id);
+                var index = 0;
+                foreach (var value in ProjectParts(row, scope, values, rates))
+                    part.Add(new(row, 0), scope, value, index++);
+            }
+            return part.Save(day);
+        }
+
         private static Chunk Read(SqliteConnection db, SqliteTransaction tx, ScopeQuery query, int? kind,
             ref long traffic, ref long displayRows, CancellationToken cancellationToken, long? detailDay = null)
         {
@@ -304,7 +425,7 @@ public sealed partial class ScopeLedger
             // Only the row ordering key is restricted to a detail day.
             var filter = detailDay.HasValue ? "start_ticks>=$lo AND start_ticks<$hi" : "kind=$kind";
             using (var cmd = Cmd(db, tx, "SELECT * FROM (" + RecordsSql + ") WHERE " + filter + " ORDER BY start_ticks DESC,scope_id,kind,row_id;",
-                ("$basis", "local_proxy"), ("$id", null), ("$ids", null), ("$name", null),
+                ("$basis", "local_proxy"), ("$id", query.ScopeId), ("$ids", query.ScopeIds is null ? null : JsonSerializer.Serialize(query.ScopeIds)), ("$name", null),
                 ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks), ("$kind", kind), ("$lo", detailDay), ("$hi", detailDay + Day)))
             using (var reader = cmd.ExecuteReader())
                 while (reader.Read()) { cancellationToken.ThrowIfCancellationRequested(); rows.Add(new(ReadStoredTraffic(reader, directory), reader.GetInt64(8))); traffic++; }
@@ -335,7 +456,7 @@ public sealed partial class ScopeLedger
             new(rank, new(scope.Basis, r.ScopeId, value.Display.OriginalName ?? scope.Name, Iso(r.Start), Iso(r.End),
                 Text(value.Upload), Text(value.Download), r.Quality, r.PartialCoverage) { Display = value.Display.Result() });
 
-        private static void ProjectInto(Aggregate aggregate, Chunk chunk, CancellationToken cancellationToken, long? skip = null, int take = 0)
+        private static void ProjectInto(Aggregate aggregate, Chunk chunk, CancellationToken cancellationToken, long? skip = null, int take = 0, string? name = null)
         {
             var metadata = TrafficDisplayStore.Parse(chunk.Metadata, cancellationToken);
             var projections = new Dictionary<long, ScopeProjection>(); var rates = new Dictionary<string, BigInteger>(StringComparer.Ordinal);
@@ -348,6 +469,7 @@ public sealed partial class ScopeLedger
                     var index = part++;
                     if (skip is null) { aggregate.Add(row, scope, value, index); continue; }
                     if (value.Upload == 0 && value.Download == 0) continue;
+                    if (name is not null && (value.Display.OriginalName ?? scope.Name) != name) continue;
                     if (skip > 0) { skip--; continue; }
                     var r = row.Traffic;
                     aggregate.Details.Add(ToDetail(new(r.Start, r.ScopeId, r.Kind, row.Row, index), r, scope, value));
@@ -355,16 +477,21 @@ public sealed partial class ScopeLedger
                 }
             }
         }
-        private static List<ScopeGap> ReadGaps(SqliteConnection db, SqliteTransaction tx, ScopeQuery query, CancellationToken cancellationToken)
+        private static List<ScopeGap> ReadGaps(SqliteConnection db, SqliteTransaction tx, ScopeQuery query, HashSet<long> matched, CancellationToken cancellationToken)
         {
             using var cmd = Cmd(db, tx, """
                 SELECT g.scope_id,g.origin,g.start_ticks,g.end_ticks,g.reason,g.is_open
                 FROM scope_gaps g LEFT JOIN measurement_scopes s ON s.scope_id=g.scope_id
-                WHERE (g.scope_id IS NULL OR s.basis IN ('actual_member','legacy_proxy'))
+                WHERE (g.scope_id IS NULL OR (s.basis IN ('actual_member','legacy_proxy')
+                    AND ($id IS NULL OR g.scope_id=$id)
+                    AND ($ids IS NULL OR g.scope_id IN (SELECT value FROM json_each($ids)))
+                    AND ($name IS NULL OR s.name=$name OR g.scope_id IN (SELECT value FROM json_each($matched)))))
                     AND ((g.start_ticks<$end AND (g.end_ticks>$start OR g.is_open=1))
                         OR (g.start_ticks=g.end_ticks AND g.start_ticks >= $start AND g.start_ticks<$end))
                 ORDER BY g.start_ticks,g.id;
-                """, ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks));
+                """, ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks), ("$id", query.ScopeId),
+                ("$ids", query.ScopeIds is null ? null : JsonSerializer.Serialize(query.ScopeIds)),
+                ("$name", query.ScopeName), ("$matched", query.ScopeName is null ? null : JsonSerializer.Serialize(matched)));
             using var r = cmd.ExecuteReader(); var gaps = new List<ScopeGap>();
             while (r.Read()) { cancellationToken.ThrowIfCancellationRequested(); gaps.Add(new(r.IsDBNull(0) ? null : r.GetInt64(0), r.GetString(1), Iso(r.GetInt64(2)), Iso(r.GetInt64(3)), r.GetString(4), r.GetInt64(5) != 0)); }
             return gaps;
@@ -377,61 +504,90 @@ public sealed partial class ScopeLedger
             cancellationToken.ThrowIfCancellationRequested();
             var clock = Stopwatch.StartNew();
             long traffic = 0, displayRows = 0; var hits = 0; var rawDays = 0;
-            var pieces = new List<Piece>(); var chunks = new List<Chunk>(); List<ScopeGap> gaps = [];
+            List<ScopeGap> gaps;
             var today = DayStart(time.GetUtcNow().UtcTicks);
-            Dictionary<long, long>? counts = query.Page == 0 ? null : [];
+            var selected = query.ScopeId is not null || query.ScopeIds is not null || query.ScopeName is not null;
+            var ids = query.ScopeIds?.ToHashSet();
+            if (query.ScopeId is long id)
+                ids = ids is null || ids.Contains(id) ? [id] : [];
+            Dictionary<long, long>? counts = query.Page == 0 && !selected ? null : [];
             var aggregate = new Aggregate(query, counts);
-            TimeSpan snapshot;
+            var previous = recent;
+            Dictionary<long, Decoded>? decoded = persisted && query.Bucket == "day" ? [] : null;
+            var budget = 1_048_576; // UTF-16 code units, at most 31 days
+            void Remember(long day, string payload, string hash, Piece piece)
+            {
+                if (decoded is null || payload.Length > budget) return;
+                budget -= payload.Length;
+                decoded[day] = new(hash, piece);
+            }
+            var snapshot = TimeSpan.Zero;
             try
             {
                 using var db = Open(false); using var tx = db.BeginTransaction(deferred: true);
                 var entries = Entries(db, tx, query.Start.UtcTicks, query.End.UtcTicks, cancellationToken);
-                var validated = new List<(Entry Entry, Piece? Piece)>();
+                var recovery = Read(db, tx, query, 1, ref traffic, ref displayRows, cancellationToken);
+                snapshot = clock.Elapsed;
+                // Recovery classification and ordering always use the original interval.
+                ProjectInto(aggregate, recovery, cancellationToken);
+                var pieces = new Dictionary<long, Piece>();
+                bool? pooled = null;
                 foreach (var entry in entries)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    validated.Add((entry, entry.Day < today ? Valid(entry) : null));
+                    var piece = entry.Day < today ? Valid(entry, previous) : null;
+                    if (piece is not null) Remember(entry.Day, entry.Payload!, entry.Hash!, piece);
+                    if (piece is not null && selected && !CanSelect(piece, ids)) piece = null;
+                    if (piece is not null)
+                    {
+                        hits++;
+                        if (selected) { aggregate.AddSelected(piece, ids); continue; }
+                    }
+                    else
+                    {
+                        var started = clock.Elapsed;
+                        piece = ScanDay(db, tx, entry.Day, query, pooled ??= TrafficDisplayStore.HasPool(db, tx),
+                            ref traffic, ref displayRows, cancellationToken);
+                        snapshot += clock.Elapsed - started;
+                        if (query.ScopeName is not null) aggregate.Matched.UnionWith(piece.Scopes.Select(p => p.Id));
+                        rawDays++;
+                        // Only a full unfiltered projection may populate the shared cache.
+                        if (persisted && !selected && query.Page == 0 && entry.Day < today && entry.Revision > 0)
+                        {
+                            request ??= new();
+                            var payload = JsonSerializer.Serialize(piece);
+                            var hash = Hash(payload);
+                            request.Days.Add(entry.Day, (entry.Revision, payload, hash));
+                            Remember(entry.Day, payload, hash, piece);
+                        }
+                    }
+                    aggregate.Add(piece);
+                    if (counts is not null && piece.Count > 0) pieces.Add(entry.Day, piece);
                 }
-                var missing = validated.Where(x => x.Entry.Revision > 0 && x.Entry.Day < today && x.Piece is null).Select(x => x.Entry).ToArray();
-                if (query.Page == 0 && missing.Length != 0) request = new(missing.Select(x => x.Day).ToArray(),
-                    missing.Where(x => x.StoredRevision == x.Revision && x.Rule == Rule).Select(x => x.Day).ToArray());
-                // No usable materialization: execute the original Query exactly once.
-                if (validated.All(x => x.Piece is null)) return null;
-                foreach (var (entry, piece) in validated)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (piece is not null) { pieces.Add(piece); hits++; }
-                    else { chunks.Add(Read(db, tx, Daily(entry.Day), 0, ref traffic, ref displayRows, cancellationToken)); rawDays++; }
-                }
-                chunks.Add(Read(db, tx, query, 1, ref traffic, ref displayRows, cancellationToken));
-                gaps = ReadGaps(db, tx, query, cancellationToken);
-                if (counts is null) tx.Commit();
-                snapshot = clock.Elapsed;
-                Combine(aggregate, query, counts, chunks, pieces, cancellationToken);
                 if (counts is not null)
                 {
-                    // Counts are expanded nonzero display parts, not SQLite row counts.
-                    // Keep this reader's snapshot until the last detail lookup finishes.
                     var skip = (long)query.Page * query.PageSize;
                     foreach (var (day, count) in counts.OrderByDescending(x => x.Key))
                     {
                         if (skip >= count) { skip -= count; continue; }
                         var take = (int)Math.Min(count - skip, query.PageSize - aggregate.Details.Count);
-                        var piece = pieces.Find(x => x.Day == day);
-                        if (piece is not null && piece.Count == count && skip + take <= piece.Details.Length)
+                        if (pieces.TryGetValue(day, out var piece) && piece.Count == count && skip + take <= piece.Details.Length)
                             aggregate.Details.AddRange(piece.Details.Skip((int)skip).Take(take));
                         else
                         {
                             var started = clock.Elapsed;
                             var detail = Read(db, tx, query, null, ref traffic, ref displayRows, cancellationToken, day);
                             snapshot += clock.Elapsed - started;
-                            ProjectInto(aggregate, detail, cancellationToken, skip, take);
+                            ProjectInto(aggregate, detail, cancellationToken, skip, take, query.ScopeName);
                         }
                         if (aggregate.Details.Count == query.PageSize) break;
                         skip = 0;
                     }
-                    tx.Commit();
                 }
+                var gapStart = clock.Elapsed;
+                gaps = ReadGaps(db, tx, query, aggregate.Matched, cancellationToken);
+                tx.Commit();
+                snapshot += clock.Elapsed - gapStart;
             }
             catch (SqliteException)
             {
@@ -439,50 +595,38 @@ public sealed partial class ScopeLedger
             }
             cancellationToken.ThrowIfCancellationRequested();
             var response = aggregate.Finish(gaps, true);
+            if (decoded is not null) recent = decoded;
             observer?.Invoke(new(TimeSpan.Zero, TimeSpan.Zero, clock.Elapsed - snapshot, clock.Elapsed, traffic, displayRows)
             { HistoricalSummaryDays = hits, RawSummaryDays = rawDays, SnapshotRead = snapshot });
             return response;
         }
 
-        private static void Combine(Aggregate aggregate, ScopeQuery query, Dictionary<long, long>? counts,
-            List<Chunk> chunks, List<Piece> pieces, CancellationToken cancellationToken)
+        private static bool CanSelect(Piece piece, HashSet<long>? ids)
         {
-            foreach (var chunk in chunks)
+            long remaining = piece.Count;
+            foreach (var p in piece.Scopes)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var part = new Aggregate(query, counts); ProjectInto(part, chunk, cancellationToken);
-                aggregate.Total.Add(part.Total.U, part.Total.D); aggregate.Recovered.Add(part.Recovered.U, part.Recovered.D);
-                aggregate.Partial.Add(part.Partial.U, part.Partial.D); aggregate.Unbucketed.Add(part.Unbucketed.U, part.Unbucketed.D);
-                aggregate.Display.Merge(part.Display.Save()); aggregate.Count += part.Count; aggregate.Details.AddRange(part.Details);
-                foreach (var (id, value) in part.Scopes)
-                {
-                    var sum = aggregate.Scope(id, value.Name, value.First, value.Last, value.Merge);
-                    sum.Total.Add(value.Total.U, value.Total.D); sum.Recovered.Add(value.Recovered.U, value.Recovered.D); sum.Display.Merge(value.Display.Save());
-                }
-                foreach (var (name, value) in part.Names)
-                { var sum = aggregate.Name(name, value.First); sum.Total.Add(value.Total.U, value.Total.D); sum.Display.Merge(value.Display.Save()); }
-                foreach (var (label, value) in part.Series)
-                {
-                    if (!aggregate.Series.TryGetValue(label, out var sum)) aggregate.Series.Add(label, sum = new(value.At));
-                    sum.At = Math.Min(sum.At, value.At); sum.Total.Add(value.Total.U, value.Total.D);
-                    sum.Recovered.Add(value.Recovered.U, value.Recovered.D); sum.Display.Merge(value.Display.Save());
-                }
+                if (p.Count is not long count || count < 0 || count > remaining) return false;
+                if (p.Display.MixedName && (ids is null || ids.Contains(p.Id))) return false;
+                remaining -= count;
             }
-            foreach (var piece in pieces) { cancellationToken.ThrowIfCancellationRequested(); aggregate.Add(piece); }
+            return remaining == 0;
         }
+
         private static long DayStart(long ticks) => ((ticks + Offset) / Day) * Day - Offset;
         internal void Request(BuildRequest? request)
         {
-            if (request is null) return;
+            if (!persisted || request is null) return;
             lock (workGate)
             {
                 if (disposed) return;
-                pending = pending is null ? request : new(pending.Days.Concat(request.Days).Distinct().ToArray(),
-                    pending.ForceDays.Concat(request.ForceDays).Distinct().ToArray());
-                if (!running) { running = true; worker = Task.Run(BuildPendingAsync); }
+                // Keep at most the latest request pending. Dropped derived days
+                // can always be regenerated from the next foreground read.
+                pending = request;
+                if (!running) { running = true; worker = Task.Run(PublishPending); }
             }
         }
-        private async Task BuildPendingAsync()
+        private void PublishPending()
         {
             var cancellationToken = stopping.Token;
             try
@@ -495,62 +639,31 @@ public sealed partial class ScopeLedger
                         if (pending is null) { running = false; return; }
                         request = pending; pending = null;
                     }
-                    long[] days;
-                    using (var db = Open(false)) using (var tx = db.BeginTransaction(deferred: true))
-                    {
-                        using var c = Cmd(db, tx, """
-                            SELECT d.day FROM history_summary_days d LEFT JOIN history_summary_cache c ON c.day=d.day
-                            WHERE d.day IN (SELECT value FROM json_each($days)) AND d.day<$today
-                                AND (c.day IS NULL OR c.revision!=d.revision OR c.rule!=$rule
-                                    OR d.day IN (SELECT value FROM json_each($forced))) ORDER BY d.day DESC;
-                            """, ("$days", JsonSerializer.Serialize(request.Days)), ("$forced", JsonSerializer.Serialize(request.ForceDays)),
-                            ("$today", DayStart(time.GetUtcNow().UtcTicks)), ("$rule", Rule));
-                        using var reader = c.ExecuteReader(); var selected = new List<long>();
-                        while (reader.Read()) { cancellationToken.ThrowIfCancellationRequested(); selected.Add(reader.GetInt64(0)); }
-                        days = selected.ToArray(); tx.Commit();
-                    }
-                    // A single day per batch; read/compute never holds the collector's gate.
-                    foreach (var day in days)
+                    using var db = Open(true);
+                    foreach (var (day, (revision, payload, hash)) in request.Days)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
-                        BuildDay(day, cancellationToken);
-                        await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken).ConfigureAwait(false);
+                        if (day >= DayStart(time.GetUtcNow().UtcTicks)) continue;
+                        using var tx = db.BeginTransaction();
+                        cancellationToken.ThrowIfCancellationRequested();
+                        // A concurrent write or retention pass invalidates the prepared
+                        // result. Never publish a stale payload against a later revision.
+                        using var c = Cmd(db, tx, """
+                            INSERT INTO history_summary_cache(day,revision,rule,payload,sha256)
+                            SELECT day,revision,$rule,$payload,$hash FROM history_summary_days
+                            WHERE day=$day AND revision=$rev
+                            ON CONFLICT(day) DO UPDATE SET revision=excluded.revision,rule=excluded.rule,
+                                payload=excluded.payload,sha256=excluded.sha256;
+                            """, ("$day", day), ("$rev", revision), ("$rule", Rule), ("$payload", payload), ("$hash", hash));
+                        c.ExecuteNonQuery();
+                        tx.Commit();
                     }
                 }
             }
-            catch (Exception ex) when (ex is OperationCanceledException or SqliteException or InvalidOperationException or JsonException)
+            catch (Exception ex) when (ex is OperationCanceledException or SqliteException or InvalidOperationException)
             {
-                // Keep revisions dirty. A later eligible request can retry; never spin on a failure.
+                // A later eligible request can retry. Never spin on a failure.
                 lock (workGate) { running = false; pending = null; }
-            }
-        }
-        private void BuildDay(long day, CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            Chunk chunk; long revision; long traffic = 0, displayRows = 0;
-            using (var db = Open(false)) using (var tx = db.BeginTransaction(deferred: true))
-            {
-                var entry = Entries(db, tx, day, day + Day, cancellationToken).SingleOrDefault();
-                if (entry is null || Valid(entry) is not null) return;
-                revision = entry.Revision;
-                chunk = Read(db, tx, Daily(day), 0, ref traffic, ref displayRows, cancellationToken); tx.Commit();
-            }
-            var aggregate = new Aggregate(Daily(day)); ProjectInto(aggregate, chunk, cancellationToken);
-            var payload = JsonSerializer.Serialize(aggregate.Save(day)); var hash = Hash(payload);
-            cancellationToken.ThrowIfCancellationRequested();
-            using (var db = Open(true)) using (var tx = db.BeginTransaction())
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                using var check = Cmd(db, tx, "SELECT revision FROM history_summary_days WHERE day=$day;", ("$day", day));
-                if (check.ExecuteScalar() is long current && current == revision)
-                {
-                    using var c = Cmd(db, tx, """
-                        INSERT INTO history_summary_cache(day,revision,rule,payload,sha256) VALUES($day,$rev,$rule,$payload,$hash)
-                        ON CONFLICT(day) DO UPDATE SET revision=excluded.revision,rule=excluded.rule,payload=excluded.payload,sha256=excluded.sha256;
-                        """, ("$day", day), ("$rev", revision), ("$rule", Rule), ("$payload", payload), ("$hash", hash));
-                    c.ExecuteNonQuery();
-                }
-                tx.Commit();
             }
         }
         public void Dispose()
@@ -559,7 +672,7 @@ public sealed partial class ScopeLedger
             lock (workGate)
             {
                 if (disposed) return;
-                disposed = true; pending = null; stopping.Cancel(); active = worker;
+                disposed = true; pending = null; recent = null; stopping.Cancel(); active = worker;
             }
             active.GetAwaiter().GetResult();
             stopping.Dispose();

@@ -32,6 +32,12 @@ pub struct Query {
     non_zero_records: bool,
 }
 
+impl Query {
+    fn filtered(&self) -> bool {
+        self.scope_id.is_some() || self.scope_ids.is_some() || self.scope_name.is_some()
+    }
+}
+
 struct Scope {
     id: i64,
     basis: String,
@@ -106,7 +112,7 @@ impl Reader {
             (2, true, 3) => Layout::Dictionary,
             _ => anyhow::bail!("unsupported snapshot dictionary"),
         };
-        let scopes = directory(&tx, q)?;
+        let scopes = directory(&tx, q, true)?;
         let ids = serde_json::to_string(&scopes.keys().collect::<Vec<_>>())?;
         let mut agg = Aggregate::new(q)?;
         if let Some(name) = &q.scope_name {
@@ -121,7 +127,7 @@ impl Reader {
             summary::Plan::default()
         };
         let hits = plan.pieces.len();
-        if hits > 0 && q.page > 0 {
+        if hits > 0 && (q.page > 0 || q.filtered()) {
             agg.count_days();
         }
         project(
@@ -158,7 +164,7 @@ impl Reader {
     }
 }
 
-fn directory(tx: &Transaction<'_>, q: &Query) -> Result<HashMap<i64, Scope>> {
+fn directory(tx: &Transaction<'_>, q: &Query, filtered: bool) -> Result<HashMap<i64, Scope>> {
     let ids = q
         .scope_ids
         .as_ref()
@@ -170,7 +176,11 @@ fn directory(tx: &Transaction<'_>, q: &Query) -> Result<HashMap<i64, Scope>> {
           AND (?2 IS NULL OR scope_id=?2)
           AND (?3 IS NULL OR scope_id IN (SELECT value FROM json_each(?3)))",
     )?;
-    let mut rows = statement.query(params![q.basis, q.scope_id, ids])?;
+    let mut rows = statement.query(params![
+        q.basis,
+        q.scope_id.filter(|_| filtered),
+        ids.filter(|_| filtered)
+    ])?;
     let mut scopes = HashMap::new();
     while let Some(row) = rows.next()? {
         let id = row.get(0)?;

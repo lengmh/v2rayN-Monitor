@@ -2066,3 +2066,34 @@ test('an expired last page reloads page one without changing the history range',
   assert.deepEqual(queries.map(q => q.get('page')), ['0', '1', '1', '0']);
   assert.equal(new Set(queries.map(q => q.get('start'))).size, 1);
 });
+
+test('restoring a hidden page coalesces visibility and bfcache events, and keeps a failed read explicit', async t => {
+  let hold = false;
+  const pending = [];
+  const { w, calls, get, change } = await fixture(t, {
+    '/api/history': () => hold ? new Promise(resolve => pending.push(resolve)) : Response.json(history)
+  });
+  const reads = () => calls.filter(c => c.path === '/api/history');
+  for (const first of ['pageshow', 'visibilitychange']) {
+    const before = reads().length;
+    hold = true;
+    Object.defineProperty(w.document, 'hidden', { configurable: true, value: true });
+    w.document.dispatchEvent(new w.Event('visibilitychange'));
+    w.dispatchEvent(new w.PageTransitionEvent('pagehide', { persisted: true }));
+    Object.defineProperty(w.document, 'hidden', { configurable: true, value: false });
+    const restored = () => w.dispatchEvent(new w.PageTransitionEvent('pageshow', { persisted: true }));
+    const visible = () => w.document.dispatchEvent(new w.Event('visibilitychange'));
+    for (const event of first === 'pageshow' ? [restored, visible] : [visible, restored]) event();
+    get('refresh-note').click();
+    assert.equal(reads().length, before + 1);
+    assert.equal(reads().at(-1).signal.aborted, false);
+    assert.match(get('refresh-note').textContent, /显示上次结果/);
+    pending.shift()(Response.json({}, { status: 503 }));
+    await until(() => !get('refresh-note').disabled);
+    assert.match(get('global-error').textContent, /可能已过期/);
+    assert.equal(get('total-exact').textContent, '16,106,127,360 bytes');
+    hold = false;
+    change('node-filter', first === 'pageshow' ? 'a' : '');
+    await until(() => get('global-error').hidden && !get('refresh-note').disabled);
+  }
+});

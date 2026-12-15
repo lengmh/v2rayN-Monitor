@@ -158,7 +158,7 @@ test('manual history refresh preserves filters and supports keyboard without ove
   const selected = queries().at(-1).url.search, count = queries().length;
   held = true;
   await button.click();
-  await expect(button).toHaveText('正在更新…');
+  await expect(button).toHaveText('正在更新 · 显示上次结果');
   await expect(button).toBeDisabled();
   await expect(button).toHaveAttribute('aria-busy', 'true');
   await expect.poll(() => queries().length).toBe(count + 1);

@@ -43,9 +43,6 @@ fn eligible(q: &Query) -> bool {
         || q.time_zone_id != "Asia/Shanghai"
         || !q.non_zero_records
         || !(1..=50).contains(&q.page_size)
-        || q.scope_id.is_some()
-        || q.scope_ids.is_some()
-        || q.scope_name.is_some()
         || !(1992..9999).contains(&q.start.year())
     {
         return false;
@@ -128,6 +125,7 @@ pub(crate) struct Rank {
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct Part {
     pub id: Option<i64>,
+    pub count: Option<u64>,
     pub name: String,
     pub first: Rank,
     pub merge: Option<String>,
@@ -156,6 +154,17 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
+    fn selectable(&self, selected: &HashMap<i64, Scope>) -> bool {
+        // Older writers had only a global count. A scope that changed names
+        // within one day needs the original capture fragments as well.
+        self.scopes.iter().try_fold(0u64, |sum, part| {
+            if part.amount.display.mixed_name && selected.contains_key(&part.first.id) {
+                return None;
+            }
+            sum.checked_add(part.count?)
+        }) == Some(self.count)
+    }
+
     fn valid(&self, day: i64, scopes: &HashMap<i64, Scope>) -> bool {
         // A valid digest only guarantees the payload was stored intact.
         // Each independent breakdown must also account for the day's bytes.
@@ -213,18 +222,28 @@ impl Plan {
         if !eligible(q) || !supported(tx)? {
             return Ok(Self::default());
         }
+        // The digest covers all scopes, including ones outside this filter.
+        let full = if q.scope_id.is_some() || q.scope_ids.is_some() {
+            Some(super::directory(tx, q, false)?)
+        } else {
+            None
+        };
         let now: i64 = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
         let today = day_start(EPOCH + now * SECOND);
         let mut stmt = tx.prepare(
             "SELECT d.day,c.payload,c.sha256 FROM history_summary_days d
              JOIN history_summary_cache c ON c.day=d.day AND c.revision=d.revision
-             WHERE d.day>=?1 AND d.day<?2 AND c.rule=?3 ORDER BY d.day DESC",
+             WHERE d.day>=?1 AND d.day<?2 AND d.revision>0 AND c.rule=?3 ORDER BY d.day DESC",
         )?;
         let mut rows = stmt.query(params![start, end.min(today), RULE])?;
         let mut pieces = vec![];
         let mut windows = vec![];
         let mut until = end;
-        let mut needed = if q.page == 0 { q.page_size as usize } else { 0 };
+        let mut needed = if q.page == 0 && !q.filtered() {
+            q.page_size as usize
+        } else {
+            0
+        };
         while let Some(row) = rows.next()? {
             let day: i64 = row.get(0)?;
             let payload = row.get_ref(1)?.as_str()?;
@@ -238,7 +257,9 @@ impl Plan {
             let Ok(mut piece) = serde_json::from_str::<Piece>(payload) else {
                 continue;
             };
-            if !piece.valid(day, scopes) {
+            if !piece.valid(day, full.as_ref().unwrap_or(scopes))
+                || (q.filtered() && !piece.selectable(scopes))
+            {
                 continue;
             }
             // Only the first page can always use the cached prefix. Later

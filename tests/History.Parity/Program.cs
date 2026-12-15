@@ -9,13 +9,23 @@ using V2rayNMonitor.Core;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak"))
-    throw new ArgumentException("Expected path to monitor-history and optional --bench or --soak");
+    throw new ArgumentException("Expected --profile, --dashboard-profile, or path to monitor-history and optional --bench or --soak");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
 var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCulture);
 var checks = 0;
 try
 {
+    if (args is ["--dashboard-profile"])
+    {
+        await HistoryProfile.ServeAsync(root.FullName, SeedBenchmark);
+        return;
+    }
+    if (args is ["--profile"])
+    {
+        HistoryProfile.Run(root.FullName, SeedBenchmark);
+        return;
+    }
     foreach (var v3 in new[] { false, true })
     foreach (var display in new[] { false, true })
     {
@@ -40,6 +50,16 @@ try
             all with { End = start.AddMinutes(5), TimeZoneId = "Asia/Shanghai" },
             all with { End = start.AddYears(1), TimeZoneId = "UTC", Bucket = "month" }
         };
+        // Natural periods on display ledgers also use isolated reads before
+        // summary initialization. The Rust raw reader is independent here.
+        var localStart = new DateTimeOffset(2026, 11, 1, 0, 0, 0, TimeSpan.FromHours(8));
+        var natural = new ScopeQuery("local_proxy", localStart, localStart.AddMonths(1), "Asia/Shanghai", "day")
+            { NonZeroRecords = true };
+        queries.AddRange([natural, natural with { ScopeId = scopes[0].Id },
+            natural with { ScopeIds = [scopes[1].Id, scopes[0].Id], Page = 1, PageSize = 2 },
+            natural with { ScopeName = "Synthetic A 2x" },
+            natural with { ScopeName = "Synthetic missing" },
+            natural with { Start = localStart.AddMonths(-10), End = localStart.AddMonths(2), Bucket = "month" }]);
         queries.AddRange(reference.Bases.Select(basis => all with { Basis = basis }));
         if (v3)
         {
@@ -99,6 +119,10 @@ try
             Compare(reference, reader, month, 8, 31);
             Compare(reference, reader, month with { Page = 1 }, 8, 31);
             Compare(reference, reader, month with { Page = 1700 }, 8, 31);
+            Console.WriteLine("Filtered: single scope, scope set page two, captured name.");
+            Compare(reference, reader, month with { ScopeId = 2 }, 8, 31);
+            Compare(reference, reader, month with { ScopeIds = [1, 3], Page = 1 }, 8, 31);
+            Compare(reference, reader, month with { ScopeName = "Synthetic 2" }, 8, 31);
             Finish(reader);
         }
         // Keep the tail unmaterialized while timing both readers. The C#
@@ -296,7 +320,7 @@ static void CheckDictionary(string directory, string binary)
     {
         foreach (var query in new[] { month, month with { Page = 1, PageSize = 2 }, month with { ScopeName = "Synthetic A 2x" } })
         {
-            Compare(reference, reader, query, 1, query.ScopeName is null ? 2 : 0);
+            Compare(reference, reader, query, 1, query.ScopeName is null ? 2 : 1);
             if (JsonSerializer.Serialize(reference.Query(query)) != JsonSerializer.Serialize(compact.Query(query)))
                 throw new Exception("Compact C# query mismatch");
         }
@@ -371,7 +395,7 @@ static void CheckPages(string directory, string binary)
         var expected = raw with { Records = raw.Records.Skip((int)Math.Min(offset, 1000)).Take(query.PageSize).ToArray() };
         var actual = reference.Query(query, observer: m =>
         {
-            if (m.HistoricalSummaryDays != hits) throw new Exception("C# page missed valid summaries");
+            if (m.HistoricalSummaryDays != hits) throw new Exception($"C# expected {hits} summaries, got {m.HistoricalSummaryDays} for {query}");
         });
         if (JsonSerializer.Serialize(expected) != JsonSerializer.Serialize(actual))
             throw new Exception($"C# summary paging mismatch for {query}");
@@ -381,11 +405,47 @@ static void CheckPages(string directory, string binary)
     foreach (var size in new[] { 7, 50 })
         for (int page = 1; page <= 270 / size + 1; page++)
             Check(month with { Page = page, PageSize = size }, 3);
+    // Two days contain multiple names for scope 1. Filtering must use the raw
+    // fragments on those days, including when the requested name is absent.
+    foreach (var page in new[] { 0, 1, 3, 25 })
+    {
+        var window = month with { Page = page, PageSize = 3 };
+        Check(window with { ScopeId = 1 }, 1);
+        Check(window with { ScopeIds = [2, 1, 2] }, 1);
+        Check(window with { ScopeId = 2 }, 3);
+        Check(window with { ScopeIds = [] }, 3);
+        Check(window with { ScopeId = 1, ScopeIds = [2] }, 3);
+        Check(window with { ScopeName = "Synthetic part" }, 1);
+        Check(window with { ScopeName = "Synthetic A 2x" }, 1);
+        Check(window with { ScopeName = "Synthetic missing" }, 1);
+        Check(window with { ScopeId = 2, ScopeName = "Synthetic B 0x" }, 3);
+        Check(window with { ScopeIds = [2, 3], End = start.AddYears(1), Bucket = "month" }, 3);
+    }
     Check(month with { Page = int.MaxValue }, 3);
     Check(month with { Page = 2, End = start.AddYears(1), Bucket = "month" }, 3);
     Change($"UPDATE scope_minutes SET download=download+101 WHERE start_ticks={day}+600000000");
     Check(month with { Page = 1 }, 2);
     Check(month with { Page = 4 }, 2);
+    Check(month with { ScopeId = 2, Page = 1 }, 2);
+    Check(month with { ScopeId = 1, Page = 1 }, 1);
+    // Simulate the original daily-v1 payload. The unfiltered prefix is still
+    // usable, but a filtered page must never guess a missing scope count.
+    using (var db = new SqliteConnection($"Data Source={path};Pooling=False"))
+    {
+        db.Open();
+        using var cmd = db.CreateCommand();
+        cmd.Parameters.AddWithValue("$day", start.AddDays(1).UtcTicks);
+        cmd.CommandText = "SELECT payload FROM history_summary_cache WHERE day=$day";
+        var old = JsonNode.Parse((string)cmd.ExecuteScalar()!)!;
+        foreach (var item in old["Scopes"]!.AsArray()) item!.AsObject().Remove("Count");
+        var text = old.ToJsonString();
+        cmd.CommandText = "UPDATE history_summary_cache SET payload=$payload,sha256=$hash WHERE day=$day";
+        cmd.Parameters.AddWithValue("$payload", text);
+        cmd.Parameters.AddWithValue("$hash", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))));
+        cmd.ExecuteNonQuery();
+    }
+    Check(month with { ScopeId = 2 }, 1);
+    Check(month with { Page = 1 }, 2);
     Change($"DELETE FROM history_summary_cache WHERE day={start.UtcTicks}");
     Check(month with { Page = 4 }, 1);
     Change($"DELETE FROM history_summary_days WHERE day={day}");
@@ -453,9 +513,9 @@ static void CheckSummaries(string directory, string binary)
     Check(month with { PageSize = 3 }, 9);
     Check(current, today == jan ? 0 : 1);
     Check(month with { NonZeroRecords = false }, 0);
-    Check(month with { ScopeId = 1 }, 0);
-    Check(month with { ScopeIds = [1] }, 0);
-    Check(month with { ScopeName = "Synthetic A 2x" }, 0);
+    Check(month with { ScopeId = 1 }, 8);
+    Check(month with { ScopeIds = [1] }, 8);
+    Check(month with { ScopeName = "Synthetic A 2x" }, 8);
     Check(month with { Start = first.AddMinutes(1) }, 0);
     Check(month with { TimeZoneId = "UTC" }, 0);
     Check(month with { PageSize = 51 }, 0);

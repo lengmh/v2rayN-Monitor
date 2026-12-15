@@ -2940,6 +2940,85 @@ public sealed class LedgerTests : IDisposable
     }
 
     [Fact]
+    public async Task DecodedDaysDoNotShareMutableDisplayGroupsWithCallers()
+    {
+        SeedSummaryHistory();
+        ScopeLedgerMigration.InitializeHistorySummaries(Database, Path.Combine(directory, "synthetic-backup.db"));
+        using var ledger = OpenSummaryLedger();
+        var expected = RawSummaryResult(ledger, SummaryMonth);
+        ledger.Query(SummaryMonth);
+        await SummaryWorker(ledger).WaitAsync(TimeSpan.FromSeconds(15));
+        var returned = ledger.Query(SummaryMonth).Records.First(row => row.Quality != "recovered-contained" && row.Display!.Groups.Count > 0);
+        if (returned.Display!.Groups is string[] groups) groups[0] = "Synthetic caller change";
+        Assert.Equal(expected, SummaryResult(ledger, SummaryMonth, m => Assert.Equal(3, m.HistoricalSummaryDays)));
+        RunSql("DELETE FROM history_summary_cache");
+        Assert.Equal(expected, SummaryResult(ledger, SummaryMonth, m => Assert.Equal(0, m.HistoricalSummaryDays)));
+    }
+
+    [Fact]
+    public async Task ColdSummaryCannotPublishOverANewerCollectorCommit()
+    {
+        SeedSummaryHistory();
+        ScopeLedgerMigration.InitializeHistorySummaries(Database, Path.Combine(directory, "synthetic-backup.db"));
+        using var ledger = OpenSummaryLedger();
+        var before = RawSummaryResult(ledger, SummaryMonth);
+        // Deterministically insert a collector commit between the read transaction
+        // and the publication of its derived results.
+        var response = SummaryResult(ledger, SummaryMonth, m =>
+        {
+            Assert.Equal(TimeSpan.Zero, m.LockHeld);
+            Assert.Equal(3, m.RawSummaryDays);
+            var commit = ledger.Accept(new("instance", "process", "generation", SummaryEpoch.AddDays(2).AddSeconds(3),
+                [new(Member("a", "Synthetic 1.25x"), 233, 469), new(Member("b", "Synthetic 2x"), 121, 179)], []));
+            Assert.Equal("committed", commit.Status);
+        });
+        Assert.Equal(before, response);
+        await SummaryWorker(ledger).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(2, SummaryScalar("SELECT count(*) FROM history_summary_cache"));
+        var after = RawSummaryResult(ledger, SummaryMonth);
+        Assert.NotEqual(before, after);
+        Assert.Equal(after, SummaryResult(ledger, SummaryMonth, m => Assert.Equal(1, m.RawSummaryDays)));
+        await SummaryWorker(ledger).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(after, SummaryResult(ledger, SummaryMonth, m => Assert.Equal(3, m.HistoricalSummaryDays)));
+    }
+
+    [Fact]
+    public async Task ActiveDayStaysRawUntilRolloverAndFilteredQueriesNeverPublish()
+    {
+        SeedSummaryHistory();
+        ScopeLedgerMigration.InitializeHistorySummaries(Database, Path.Combine(directory, "synthetic-backup.db"));
+        using (var active = new ScopeLedger(Database, new SummaryClock(SummaryEpoch.AddDays(2))))
+        {
+            var selected = SummaryMonth with { ScopeId = 1 };
+            Assert.Equal(RawSummaryResult(active, selected), SummaryResult(active, selected));
+            Assert.True(SummaryWorker(active).IsCompleted);
+            Assert.Equal(0, SummaryScalar("SELECT count(*) FROM history_summary_cache"));
+            Assert.Equal(RawSummaryResult(active, SummaryMonth), SummaryResult(active, SummaryMonth));
+            await SummaryWorker(active).WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.Equal(2, SummaryScalar("SELECT count(*) FROM history_summary_cache"));
+            RunSql($"UPDATE scope_minutes SET download=download+19 WHERE start_ticks={SummaryEpoch.AddDays(2).UtcTicks}");
+            Assert.Equal(RawSummaryResult(active, selected), SummaryResult(active, selected, m =>
+            {
+                Assert.Equal(2, m.HistoricalSummaryDays);
+                Assert.Equal(1, m.RawSummaryDays);
+            }));
+        }
+        using var rolled = OpenSummaryLedger();
+        Assert.Equal(RawSummaryResult(rolled, SummaryMonth), SummaryResult(rolled, SummaryMonth));
+        await SummaryWorker(rolled).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(3, SummaryScalar("SELECT count(*) FROM history_summary_cache"));
+        Assert.Equal(RawSummaryResult(rolled, SummaryMonth), SummaryResult(rolled, SummaryMonth, m => Assert.Equal(3, m.HistoricalSummaryDays)));
+        // The extra 19 bytes have no capture. Filtering this mixed day must
+        // project the residual separately rather than attributing it by name.
+        var filter = SummaryMonth with { ScopeName = "Synthetic 1.25x" };
+        Assert.Equal(RawSummaryResult(rolled, filter), SummaryResult(rolled, filter, m =>
+        {
+            Assert.Equal(2, m.HistoricalSummaryDays);
+            Assert.Equal(1, m.RawSummaryDays);
+        }));
+    }
+
+    [Fact]
     public async Task HistoricalSummaryBuildFailureKeepsExactReadsAndCollectorWritable()
     {
         SeedSummaryHistory();

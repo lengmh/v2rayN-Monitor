@@ -121,6 +121,12 @@ public sealed class ApiTests : IAsyncLifetime
         const string second = query + "&page=1&pageSize=50";
         var rawPage = await client.GetStringAsync("/api/history" + second);
         var rawScopePage = await client.GetStringAsync("/api/scope-history" + second);
+        const string selected = second + "&nodeKey=scope%3A1";
+        const string named = query + "&nodeName=Synthetic%20API%201.25x";
+        var coldSelected = await client.GetStringAsync("/api/history" + selected);
+        var coldNamed = await client.GetStringAsync("/api/scope-history" + named);
+        var export = await client.GetByteArrayAsync("/api/export" + selected);
+        Assert.Equal(52, JsonSerializer.Deserialize<JsonElement>(coldNamed).GetProperty("recordCount").GetInt32());
         Assert.Equal(2, JsonSerializer.Deserialize<JsonElement>(rawPage).GetProperty("records").GetArrayLength());
         var before = await client.GetStringAsync("/api/history" + query);
         var extension = typeof(V2rayNMonitor.Core.ScopeLedger).GetField("historySummaries",
@@ -131,6 +137,9 @@ public sealed class ApiTests : IAsyncLifetime
         Assert.Equal(before, await client.GetStringAsync("/api/history" + query));
         Assert.Equal(rawPage, await client.GetStringAsync("/api/history" + second));
         Assert.Equal(rawScopePage, await client.GetStringAsync("/api/scope-history" + second));
+        Assert.Equal(coldSelected, await client.GetStringAsync("/api/history" + selected));
+        Assert.Equal(coldNamed, await client.GetStringAsync("/api/scope-history" + named));
+        Assert.Equal(export, await client.GetByteArrayAsync("/api/export" + selected));
         var scopeBefore = await client.GetStringAsync("/api/scope-history" + query);
         Assert.Equal(scopeBefore, await client.GetStringAsync("/api/scope-history" + query));
         V2rayNMonitor.Core.ScopeQueryMetrics? metrics = null;

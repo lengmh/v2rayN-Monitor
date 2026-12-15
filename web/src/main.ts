@@ -1173,7 +1173,14 @@ async function refresh(force = false, auxiliary = false): Promise<void> {
   refreshController?.abort();
   const controller = new AbortController(); refreshController = controller;
   setHistoryBusy(true);
-  if (force) { historyRetryCount = 0; detailPopover.close(); show('global-error', false); el('summary').setAttribute('aria-busy', 'true'); put('refresh-note', '正在更新…'); }
+  const hasResult = !!(latestHistory || latestProvider || latestComparison);
+  if (force) {
+    historyRetryCount = 0;
+    detailPopover.close();
+    show('global-error', false);
+    el('summary').setAttribute('aria-busy', 'true');
+    put('refresh-note', hasResult ? '正在更新 · 显示上次结果' : '正在读取…');
+  }
   try {
     if (probeView()) {
       const probeStatus = await status;
@@ -1240,7 +1247,8 @@ async function refresh(force = false, auxiliary = false): Promise<void> {
     if (retryDelay !== null) put('refresh-note', `暂无本机记录 · ${retryDelay / 1000} 秒后重新检查`);
   } catch (error) {
     if (!controller.signal.aborted && !expired) {
-      controller.abort(); fail(`暂时无法刷新。${errorText(error)} 已显示的数据可能不是最新。`);
+      controller.abort();
+      fail(`暂时无法刷新。${errorText(error)}${hasResult ? ' 当前显示上次成功读取的结果，可能已过期。' : ''}`);
       scheduleHistoryRefresh();
       const retryDelay = error instanceof ApiError && error.status < 500 ? null : scheduleHistoryRetry();
       put('refresh-note', retryDelay === null ? '更新失败 · 请重试' : `更新失败 · ${retryDelay / 1000} 秒后重试`);
@@ -1678,7 +1686,14 @@ el('seed-demo').addEventListener('click', async () => {
   catch (error) { put('demo-result', errorText(error)); } finally { button.disabled = expired; }
 });
 window.addEventListener('pagehide', pauseRefresh);
-window.addEventListener('pageshow', event => { if (event.persisted && !expired) { scheduleRefresh(); void refresh(true, true); } });
+function resumeRefresh(): void {
+  // Back/forward cache restoration can emit both pageshow and visibilitychange.
+  // Share the pending read and start a fresh interval, even after a long pause.
+  if (expired || !ready || document.hidden || !range || refreshController) return;
+  scheduleRefresh();
+  void refresh(true, true);
+}
+window.addEventListener('pageshow', event => { if (event.persisted) resumeRefresh(); });
 let resizePending = false;
 window.addEventListener('resize', () => {
   if (resizePending) return;
@@ -1691,7 +1706,7 @@ window.addEventListener('resize', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) pauseRefresh();
-  else if (!expired && range) { scheduleRefresh(); void refresh(true, true); }
+  else resumeRefresh();
 });
 
 type TimeZoneOption = { id: string; name: string };

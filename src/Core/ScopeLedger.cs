@@ -14,11 +14,11 @@ public sealed partial class ScopeLedger : IDisposable
     internal const long ShortInterval = 10 * TimeSpan.TicksPerSecond;
     private readonly object gate = new();
     private readonly SqliteConnection connection;
-    public HistoryRetention Retention => new(connection, gate, scopes: true, display, historySummaries is not null);
+    public HistoryRetention Retention => new(connection, gate, scopes: true, display, SupportsHistorySummaries);
     private readonly TrafficDisplayStore? display;
     private readonly HistoricalSummaries? historySummaries;
     public bool SupportsDisplayMetadata => display is not null;
-    public bool SupportsHistorySummaries => historySummaries is not null;
+    public bool SupportsHistorySummaries { get; }
     private volatile bool disposed;
     internal static readonly string SchemaSql = ReadSchema("ScopeLedgerV2.sql");
     internal static readonly string ProbeUpgradeSql = ReadSchema("ScopeLedgerV3.sql");
@@ -48,12 +48,12 @@ public sealed partial class ScopeLedger : IDisposable
             ValidateSchema(connection, null, version);
             display = TrafficDisplayStore.Open(connection);
             Execute(null, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
-            if (HistoricalSummaries.IsInitialized(connection, null))
-            {
-                if (!SupportsProbes || display is null)
-                    throw new InvalidOperationException("Historical summaries require an explicitly initialized v3 display ledger.");
-                historySummaries = new(Path.GetFullPath(dbPath), timeProvider);
-            }
+            SupportsHistorySummaries = HistoricalSummaries.IsInitialized(connection, null);
+            if (SupportsHistorySummaries && (!SupportsProbes || display is null))
+                throw new InvalidOperationException("Historical summaries require an explicitly initialized v3 display ledger.");
+            // A display ledger can stream raw days without creating a cache or scheduling work.
+            if (display is not null)
+                historySummaries = new(Path.GetFullPath(dbPath), timeProvider, SupportsHistorySummaries);
         }
         catch { connection.Dispose(); throw; }
     }
@@ -643,6 +643,12 @@ public sealed partial class ScopeLedger : IDisposable
         Dictionary<string, BigInteger> rates)
     {
         var parts = metadata?.GetValueOrDefault(new(scope.Entity, row.Kind, row.Start, row.End));
+        return ProjectParts(row, scope, parts, rates);
+    }
+
+    private static IEnumerable<TrafficDisplayStore.ValueSlice> ProjectParts(StoredTraffic row, ScopeProjection scope,
+        List<TrafficDisplayStore.Part>? parts, Dictionary<string, BigInteger> rates)
+    {
         foreach (var part in TrafficDisplayStore.SplitValues(parts, row.Upload, row.Download, scope.MergeKey, rates))
             yield return part.Display.OriginalName is null && scope.Historical is not null
                 ? part with { Display = part.Display with { OriginalName = scope.Historical.OriginalName, GroupLabel = scope.Historical.GroupLabel } }
