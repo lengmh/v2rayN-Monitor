@@ -36,3 +36,4 @@ guiNDB.db
 
 TestResults/
 *.trx
+/rust/history/target/

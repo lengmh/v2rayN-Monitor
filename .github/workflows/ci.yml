@@ -6,6 +6,26 @@ on:
 permissions:
   contents: read
 jobs:
+  history-parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: cargo test --locked --release --manifest-path rust/history/Cargo.toml
+      - run: cargo build --locked --release --manifest-path rust/history/Cargo.toml
+      - name: Compare synthetic histories against ScopeLedger
+        shell: pwsh
+        run: |
+          $reader = 'rust/history/target/release/monitor-history'
+          if ($IsWindows) { $reader += '.exe' }
+          dotnet run --project tests/History.Parity -c Release -- $reader
   validate:
     strategy:
       fail-fast: false
