@@ -134,19 +134,21 @@ internal sealed class TrafficDisplayStore(SqliteConnection db)
 
     // For short scope windows (day/week including DST), use both time bounds of the
     // existing entity/kind/start index. Only minutes match by exact start. Keep all
-    // overlapping recoveries, and merge by insertion order for mixed-name minutes.
+    // overlapping recoveries. Merge only rowids in the temporary index so that
+    // SQLite need not sort full JSON snapshots to preserve part insertion order.
     private const string WindowPartsSql = """
-        SELECT entity_key,kind,start_ticks,end_ticks,snapshot,upload,download FROM (
-            SELECT rowid AS ord,entity_key,kind,start_ticks,end_ticks,snapshot,upload,download
+        SELECT entity_key,kind,start_ticks,end_ticks,snapshot,upload,download FROM ui_display_records
+        WHERE rowid IN (
+            SELECT rowid
             FROM ui_display_records
             WHERE entity_key IN (SELECT value FROM json_each($entities))
                 AND kind=0 AND start_ticks>=$start AND start_ticks<$end AND end_ticks>$start
             UNION ALL
-            SELECT rowid AS ord,entity_key,kind,start_ticks,end_ticks,snapshot,upload,download
+            SELECT rowid
             FROM ui_display_records
             WHERE entity_key IN (SELECT value FROM json_each($entities))
                 AND kind=1 AND start_ticks<$end AND end_ticks>$start
-        ) ORDER BY ord;
+        ) ORDER BY rowid;
         """;
 
     internal List<StoredPart> ReadRaw(SqliteTransaction? transaction, long start, long end,
