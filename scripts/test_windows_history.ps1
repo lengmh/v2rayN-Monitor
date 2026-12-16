@@ -36,7 +36,7 @@ Write-Host $summary[0]
 
 function Save-Measurements([string]$Line) {
     Write-Host $Line
-    if ($Line -match '^(Synthetic tray ready |PASS: (synthetic Windows tray |concurrent |steady |rust[-a-z]* cancelled a live worker |dashboard (default|rust), |crash recovery, |capacity |\d+ synthetic dates per layout, )|(inline|compact), churn=)') {
+    if ($Line -match '^(Synthetic tray ready |PASS: (synthetic Windows tray |upgrade |concurrent |steady |rust[-a-z]* cancelled a live worker |dashboard (default|rust), |crash recovery, |capacity |\d+ synthetic dates per layout, )|(inline|compact), churn=)') {
         $summary.Add($Line)
     }
 }
@@ -89,7 +89,8 @@ try {
     }
     if ($env:GITHUB_ACTIONS -eq 'true') {
         $stage = 'reader notices'
-        python scripts/prepare_history_notices.py tray
+        python tests/test_prepare_release.py
+        python scripts/prepare_history_notices.py tray --source-archive source.zip
         if (-not (Test-Path -LiteralPath tray/history/THIRD-PARTY-NOTICES.json -PathType Leaf)) {
             throw 'Missing reader notices.'
         }
@@ -107,6 +108,33 @@ try {
     node web/tests/dashboard-profile.mjs $dashboardRounds $reader --summary $browser |
         ForEach-Object { Save-Measurements $_ }
     if ($summary.Count -ne 5) { throw 'Missing dashboard comparison.' }
+
+    $stage = 'upgrade and rollback'
+    # Only read the original checkout. Shallow CI checkouts lack the previous
+    # release, so resolve its public tag in disposable storage and pin the SHA.
+    $baseline = 'ec6babc22db160c905bebe9321a58e54712df717'
+    $source = $repo
+    try {
+        git -C $repo rev-parse --verify --quiet "${baseline}^{commit}" | Out-Null
+    }
+    catch {
+        $source = Join-Path $work.FullName 'previous.git'
+        git init --bare --quiet $source
+        git -C $source fetch --quiet --no-tags --depth=1 https://github.com/lengmh/v2rayN-Monitor.git refs/tags/v0.2.1
+        if ((git -C $source rev-parse 'FETCH_HEAD^{commit}') -ne $baseline) { throw 'Unexpected v0.2.1 commit.' }
+    }
+    Write-Host "Checking synthetic upgrade and rollback against v0.2.1 ($baseline)..."
+    git -C $source archive --format=zip --output="$($work.FullName)/previous.zip" $baseline -- `
+        Directory.Build.props global.json src/Core src/Server docs/proposals/scope-ledger-v2.sql docs/proposals/scope-ledger-v3.sql
+    Expand-Archive -LiteralPath previous.zip -DestinationPath previous
+    New-Item -ItemType Directory -Path previous/tests | Out-Null
+    Copy-Item -LiteralPath tests/History.Legacy -Destination previous/tests -Recurse
+    dotnet build previous/tests/History.Legacy -c Release --disable-build-servers
+    $legacy = (Resolve-Path previous/tests/History.Legacy/bin/Release/net10.0/History.Legacy.dll).Path
+    $before = $summary.Count
+    dotnet run --no-build --project tests/History.Parity -c Release -- $reader --upgrade $legacy |
+        ForEach-Object { Save-Measurements $_ }
+    if ($summary.Count -ne $before + 1) { throw 'Missing upgrade result.' }
 
     for ($i = 1; $i -le $Rounds; $i++) {
         $stage = "concurrent round $i"

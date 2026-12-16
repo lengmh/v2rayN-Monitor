@@ -4,6 +4,7 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../History.Legacy/UpgradeFixture.cs" Link="UpgradeFixture.cs" />
     <ProjectReference Include="../../src/Core/Core.csproj" />
     <ProjectReference Include="../../src/Server/Server.csproj" />
   </ItemGroup>

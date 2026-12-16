@@ -48,6 +48,18 @@ class SourceArchiveTests(unittest.TestCase):
         self.assertFalse(release.allowed_source_name("rust/history/target/release/monitor-history.exe"))
         self.assertFalse(release.allowed_source_name("rust/history/src/private.rs"))
 
+    def test_runtime_excludes_saved_cleanup_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            commit = "a" * 40
+            receipt = root / "receipt.json"
+            receipt.write_text(json.dumps({
+                "version": "0.2.1", "sourceCommit": commit, "productVersion": "0.2.1+" + commit,
+                "selfContained": True, "runtime": "win-x64", "files": [{"name": "data/Retention.json"}]
+            }))
+            with self.assertRaisesRegex(ValueError, "Runtime data or configuration"):
+                release.read_runtime(root, receipt)
+
     def test_reader_notices_follow_the_reader_and_its_build_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -58,7 +70,7 @@ class SourceArchiveTests(unittest.TestCase):
                 for name in release.READER_INPUTS:
                     source.writestr(name, lock if name.endswith("Cargo.lock") else b"synthetic")
             reader = root / "example.exe"
-            reader.write_bytes(b"synthetic")
+            reader.write_bytes(b"synthetic /rustc/" + b"a" * 40 + b"/library/core/src/lib.rs")
             host = root / "host.dll"
             host.write_bytes(b"ordinary")
             files = {"V2rayN-Monitor.dll": host}
@@ -73,7 +85,11 @@ class SourceArchiveTests(unittest.TestCase):
             report = root / "notice.json"
             files[release.READER_NOTICES] = report
             digest = release.sha256(b"example")
+            library = {"release": "1.100.0", "commit": "a" * 40,
+                       "files": {name: digest for name in ("COPYRIGHT-library.html", "licenses/MIT.txt",
+                                                           "licenses/Apache-2.0.txt")}}
             value = {"target": release.READER_TARGET, "lockSha256": release.sha256(lock),
+                     "rustStandardLibrary": library,
                      "readerSha256": release.sha256(reader), "textsBySha256": {digest: "example"},
                      "crates": [{"name": "example", "version": "1", "sha256": "synthetic",
                                  "license": "MIT", "files": {"LICENSE": digest}}]}
@@ -83,6 +99,16 @@ class SourceArchiveTests(unittest.TestCase):
                 release.check_history(files, archive)
             host.write_bytes(pinned)
             release.check_history(files, archive)
+            for invalid in ({}, library | {"release": ""}, library | {"commit": "unknown"},
+                            library | {"commit": "b" * 40},
+                            library | {"files": {"COPYRIGHT-library.html": digest}},
+                            library | {"files": library["files"] | {"licenses/MIT.txt": "missing"}}):
+                with self.subTest(library=invalid), self.assertRaisesRegex(ValueError, "standard library"):
+                    report.write_text(json.dumps(value | {"rustStandardLibrary": invalid}))
+                    release.check_history(files, archive)
+            report.write_text(json.dumps({k: v for k, v in value.items() if k != "rustStandardLibrary"}))
+            with self.assertRaisesRegex(ValueError, "standard library"):
+                release.check_history(files, archive)
             for patch in ({"textsBySha256": {digest: "changed"}}, {"lockSha256": ""}, {"crates": []},
                           {"readerSha256": ""}, {"target": "other"}):
                 with self.subTest(patch=patch), self.assertRaises(ValueError):

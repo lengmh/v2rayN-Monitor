@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 READER = "history/monitor-history.exe"
 READER_NOTICES = "history/THIRD-PARTY-NOTICES.json"
 READER_TARGET = "x86_64-pc-windows-msvc"
+RUST_LIBRARY_FILES = ("COPYRIGHT-library.html", "licenses/MIT.txt", "licenses/Apache-2.0.txt")
 READER_INPUTS = {"rust/history/Cargo.toml", "rust/history/Cargo.lock", "rust/history/src/main.rs",
                  "rust/history/src/lib.rs", "rust/history/src/aggregate.rs", "rust/history/src/calendar.rs",
                  "rust/history/src/display.rs", "rust/history/src/summary.rs"}
@@ -173,7 +174,8 @@ def read_runtime(directory: Path, receipt: Path) -> tuple[dict, dict[str, Path]]
         require(key not in identities, "Duplicate runtime filename")
         require(PurePosixPath(name).suffix.lower() not in {".db", ".sqlite", ".sqlite3", ".csv", ".lnk", ".key", ".pem"}
                 and not key.endswith(("-wal", "-shm"))
-                and PurePosixPath(key).name not in {"settings.json", "config.json", "monitor-stats.json", "guinconfig.json"},
+                and PurePosixPath(key).name not in {"settings.json", "retention.json", "config.json",
+                                                     "monitor-stats.json", "guinconfig.json"},
                 "Runtime data or configuration must not be distributed")
         path = directory / name
         plain_path(path)
@@ -190,6 +192,16 @@ def read_runtime(directory: Path, receipt: Path) -> tuple[dict, dict[str, Path]]
              "hostpolicy.dll", "coreclr.dll", "wwwroot/index.html"} <= files.keys(),
             "Incomplete self-contained application")
     return info, files
+
+
+def check_standard_library(library: dict, texts: dict[str, str]) -> None:
+    files = library.get("files") if isinstance(library, dict) else None
+    require(isinstance(files, dict) and set(files) == set(RUST_LIBRARY_FILES)
+            and all(isinstance(digest, str) and digest in texts for digest in files.values())
+            and isinstance(library.get("release"), str) and re.fullmatch(
+                r"\d+\.\d+\.\d+(?:-(?:nightly|beta(?:\.\d+)?))?", library["release"])
+            and isinstance(library.get("commit"), str) and re.fullmatch("[a-f0-9]{40}", library["commit"]),
+            "Missing or invalid Rust standard library notices")
 
 
 def check_history(runtime: dict[str, Path], source_archive: Path) -> None:
@@ -216,6 +228,13 @@ def check_history(runtime: dict[str, Path], source_archive: Path) -> None:
     texts = report["textsBySha256"]
     require(all(text.strip() and sha256(text.encode()) == digest for digest, text in texts.items()),
             "Modified reader license text")
+    library = report.get("rustStandardLibrary", {})
+    check_standard_library(library, texts)
+    # Panic locations in stock builds can expose an old sysroot. This is a
+    # consistency check, not attestation: stripped builds may omit them.
+    revisions = re.findall(rb"rustc[/\\]([0-9a-f]{40})[/\\]library[/\\]", runtime[READER].read_bytes())
+    require(all(revision == library["commit"].encode() for revision in revisions),
+            "Reader and standard library were built by different toolchains")
     seen = set()
     for crate in report["crates"]:
         key = (crate["name"], crate["version"])
