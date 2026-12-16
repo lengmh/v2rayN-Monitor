@@ -420,6 +420,92 @@ public sealed class HistoryRetentionTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task QueuedCollectionCanPassBeforeCleanupCommitOncePerDay(bool afterDisplay, bool cancelAfterCollection)
+    {
+        using var ledger = ScopeLedger.CreateNew(PathOf(), true, true);
+        using var shutdown = new CancellationTokenSource();
+        using var pause = new CancellationTokenSource();
+        var cleaner = ledger.Retention;
+        var worker = cleaner.RunCheckpointsAsync(shutdown.Token);
+        var writer = (SqliteConnection)typeof(ScopeLedger).GetField("connection",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+        var gate = typeof(ScopeLedger).GetField("gate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+        var queued = gate.GetType().GetField("waiting",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        ScopeBatch Sample(int n) => new("synthetic", "s", "g", Today.AddSeconds(n),
+            [new(new("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a"), n, 0)], []);
+        List<Task> samples = [];
+        List<long> visible = [];
+        var old = Today.AddDays(-2).UtcTicks;
+        try
+        {
+            ledger.Accept(Sample(0));
+            Sql($"""
+                INSERT INTO scope_minutes VALUES({old},1,7,0,0,1);
+                INSERT INTO ui_display_records VALUES('scope:1',0,{old},{old + TimeSpan.TicksPerMinute},
+                    json_object('OriginalName','Synthetic','GroupLabel',NULL,'MergeKey',NULL,'Rate','1'),7,0);
+                """);
+            // Queue another collector on both attempts. The retry must make
+            // progress even under continuous pressure. Inspect the old row
+            // inside the collector transaction, before the lock is released.
+            writer.CreateFunction("queue_sample", () =>
+            {
+                var next = samples.Count + 1;
+                if (next > 2) throw new Exception("Unbounded cleanup retry");
+                samples.Add(Task.Factory.StartNew(() => ledger.Accept(Sample(next)),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                return SpinWait.SpinUntil(() => (int)queued.GetValue(gate)! > 0, TimeSpan.FromSeconds(10))
+                    ? 1 : throw new TimeoutException();
+            });
+            writer.CreateFunction("observe_old", (long count) =>
+            {
+                visible.Add(count);
+                if (cancelAfterCollection) pause.Cancel();
+                return 1;
+            });
+            using var cmd = writer.CreateCommand();
+            cmd.CommandText = $"""
+                CREATE TEMP TRIGGER during_delete AFTER DELETE ON {(afterDisplay ? "ui_display_records" : "scope_minutes")}
+                    BEGIN SELECT queue_sample(); END;
+                CREATE TEMP TRIGGER during_write AFTER UPDATE ON scope_batches
+                    BEGIN SELECT observe_old((SELECT count(*) FROM scope_minutes WHERE start_ticks={old}) +
+                        (SELECT count(*) FROM ui_display_records WHERE start_ticks={old})); END;
+                """;
+            cmd.ExecuteNonQuery();
+            var callbacks = 0;
+            HistoryCleanup Run() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token, _ => callbacks++);
+            if (cancelAfterCollection) Assert.ThrowsAny<OperationCanceledException>(() => Run());
+            else
+            {
+                var completed = Run();
+                Assert.Equal(1, completed.Days);
+                Assert.Equal(1, completed.CollectionYields);
+                Assert.True(completed.LongestYieldedLock > TimeSpan.Zero);
+                var json = System.Text.Json.JsonSerializer.Serialize(completed);
+                Assert.DoesNotContain("CollectionYields", json);
+                Assert.DoesNotContain("LongestYieldedLock", json);
+            }
+            await Task.WhenAll(samples).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(cancelAfterCollection ? new long[] { 2 } : [2, 0], visible);
+            Assert.Equal(cancelAfterCollection ? 0 : 1, callbacks);
+            Assert.Equal(cancelAfterCollection ? 1L : 0L, Sql($"SELECT count(*) FROM scope_minutes WHERE start_ticks={old}"));
+            Assert.Equal(cancelAfterCollection ? 1L : 0L, Sql($"SELECT count(*) FROM ui_display_records WHERE start_ticks={old}"));
+            Assert.Equal((long)samples.Count, Sql($"SELECT upload FROM scope_minutes WHERE start_ticks={Today.UtcTicks}"));
+            Assert.Equal("duplicate", ledger.Accept(Sample(samples.Count)).Status);
+            Assert.Equal(2, WriterPragma(ledger, "synchronous"));
+        }
+        finally
+        {
+            shutdown.Cancel();
+            await Task.WhenAll(samples.Append(worker)).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
     [Fact]
     public void ConcurrentCollectionDefersCompactionButNotDeletion()
     {

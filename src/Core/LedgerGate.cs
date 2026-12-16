@@ -12,7 +12,7 @@ internal sealed class LedgerGate
     // epochs span exactly one SQLite checkpoint call (excluding retry sleeps).
     internal int CheckpointEpoch;
     internal int ReadEpoch() => Volatile.Read(ref CheckpointEpoch);
-    private static readonly TimeSpan EarlyWindow = TimeSpan.FromMilliseconds(250);
+    internal static readonly TimeSpan EarlyWindow = TimeSpan.FromMilliseconds(250);
     private long lastCollection;
     private bool slowCommit;
     private readonly TimeProvider clock;
@@ -50,6 +50,8 @@ internal sealed class LedgerGate
     internal (object Sync, string? Path) Read(bool independent) =>
         independent && WalPath is not null ? (Readers, WalPath) : (this, null);
 
+    internal bool CollectorWaiting => Volatile.Read(ref waiting) != 0;
+
     internal Collection Collect()
     {
         Interlocked.Increment(ref waiting);
@@ -70,7 +72,7 @@ internal sealed class LedgerGate
     // Called under the monitor, outside any SQLite transaction.
     internal void YieldToCollectors(CancellationToken token)
     {
-        while (Volatile.Read(ref waiting) != 0)
+        while (CollectorWaiting)
         {
             token.ThrowIfCancellationRequested();
             Monitor.Wait(this, 25);

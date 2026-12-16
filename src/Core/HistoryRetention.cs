@@ -42,6 +42,8 @@ public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int
     [JsonIgnore] public TimeSpan LongestDayCommit { get; init; }
     [JsonIgnore] public TimeSpan WindowWait { get; init; }
     [JsonIgnore] public int SlowCommitWaits { get; init; }
+    [JsonIgnore] public int CollectionYields { get; init; }
+    [JsonIgnore] public TimeSpan LongestYieldedLock { get; init; }
     [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
     [JsonIgnore] public int CheckpointCount { get; init; }
 }
@@ -188,6 +190,28 @@ public sealed class HistoryRetention
         var windowWait = TimeSpan.Zero;
         var slowWaits = 0;
         var alreadyWaited = false;
+        var collectionYields = 0;
+        var longestYielded = TimeSpan.Zero;
+        long lastYield = 0;
+        var retried = false;
+        // A collector can arrive inside the DELETEs. Avoid making it wait
+        // through a potentially slow FULL commit as well. Roll back the
+        // entire uncommitted day, then recheck the quota and oldest date
+        // after YieldToCollectors. Retry only once, even on a busy writer.
+        bool YieldDay(SqliteTransaction tx, long acquired)
+        {
+            if (retried || gate.CheckpointWake is null || !gate.CollectorWaiting) return false;
+            // A burst of back-to-back writes must not double every DELETE.
+            if (collectionYields > 0 && Stopwatch.GetElapsedTime(lastYield) < LedgerGate.EarlyWindow) return false;
+            tx.Rollback();
+            lastYield = Stopwatch.GetTimestamp();
+            var held = Stopwatch.GetElapsedTime(acquired, lastYield);
+            if (held > longestYielded) longestYielded = held;
+            retried = true;
+            collectionYields++;
+            return true;
+        }
+
         var checkpointTime = TimeSpan.Zero;
         var checkpoints = 0;
         using var probe = wal?.CreateCommand();
@@ -275,6 +299,7 @@ public sealed class HistoryRetention
                 if (scopes) removed += DeleteRanges("scope_", tx, cutoff);
                 if (removed == 0) throw new InvalidOperationException("No complete history interval was removed.");
                 var ranges = Stopwatch.GetTimestamp();
+                if (YieldDay(tx, acquired)) continue;
                 if (display is not null)
                 {
                     var entities = "SELECT node_key FROM nodes" +
@@ -298,6 +323,7 @@ public sealed class HistoryRetention
                             WHERE c.revision<>d.revision)
                         """, tx);
                 cancellationToken.ThrowIfCancellationRequested();
+                if (YieldDay(tx, acquired)) continue;
                 var committing = Stopwatch.GetTimestamp();
                 tx.Commit();
                 var completed = Stopwatch.GetTimestamp();
@@ -305,6 +331,7 @@ public sealed class HistoryRetention
                 var commit = Stopwatch.GetElapsedTime(committing, completed);
                 if (commit > longestCommit) longestCommit = commit;
                 alreadyWaited = false;
+                retried = false;
                 through = day;
                 days++;
                 if (Stopwatch.GetElapsedTime(acquired, completed) > longest.Total)
@@ -339,7 +366,8 @@ public sealed class HistoryRetention
         return new(plan.Usage, usage, days, through)
         {
             SlowestDay = longest, LongestDayCommit = longestCommit, WindowWait = windowWait,
-            SlowCommitWaits = slowWaits, CheckpointTime = checkpointTime, CheckpointCount = checkpoints
+            SlowCommitWaits = slowWaits, CollectionYields = collectionYields, LongestYieldedLock = longestYielded,
+            CheckpointTime = checkpointTime, CheckpointCount = checkpoints
         };
     }
 

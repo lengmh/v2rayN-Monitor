@@ -6,11 +6,14 @@ using V2rayNMonitor.Server;
 
 internal static partial class ConcurrentHistory
 {
+    internal enum Load { Writer, Reads, Retention }
+
     // Wall time, one server, one reader and three successively shorter retention
     // windows. Never speed up the collector to catch up after a slow commit.
-    internal static async Task SteadyAsync(string root, string binary,
-        Action<string, DateTimeOffset, int, bool> seed, int seconds)
+    internal static async Task SteadyAsync(string root, string? binary,
+        Action<string, DateTimeOffset, int, bool> seed, int seconds, Load? probe = null)
     {
+        var load = probe ?? Load.Retention;
         const int days = 12;
         var today = new DateTimeOffset(DateTime.UtcNow.Date);
         var db = Path.Combine(root, "history.db");
@@ -24,10 +27,11 @@ internal static partial class ConcurrentHistory
         var remaining = days;
         long peakWal = 0, peakReader = 0;
         var writes = new List<Write>();
+        var windows = new List<(long Start, long End)>();
         string expected;
         var clock = new Stopwatch();
         await using (var server = await MonitorServer.StartAsync(root, Directory.CreateDirectory(Path.Combine(root, "web")).FullName,
-            useProbeLedger: true, rustHistory: RuntimeChecks.Pin(binary)))
+            useProbeLedger: true, rustHistory: binary is null ? null : RuntimeChecks.Pin(binary)))
         {
             server.UpdateSettings(server.Settings with { TimeZoneId = "UTC" });
             using var http = await RuntimeChecks.Login(server);
@@ -70,18 +74,22 @@ internal static partial class ConcurrentHistory
             try
             {
                 await ready.Task.WaitAsync(TimeSpan.FromSeconds(30));
-                await Read();
-                using var worker = Process.GetProcessById(server.RustHistory!.WorkerId ?? throw new Exception("Reader missing"));
+                if (load != Load.Writer) await Read();
+                using var worker = binary is null || load == Load.Writer ? null :
+                    Process.GetProcessById(server.RustHistory!.WorkerId ?? throw new Exception("Reader missing"));
                 for (var step = 1; step <= 4; step++)
                 {
                     while (clock.Elapsed.TotalSeconds < seconds * step / 4.0)
                     {
                         await Task.Delay(1000);
                         if (writer.IsCompleted) await writer;
+                        if (load == Load.Writer) continue;
                         await Read();
+                        if (worker is null) continue;
                         worker.Refresh();
                         peakReader = Math.Max(peakReader, worker.WorkingSet64);
                     }
+                    if (load != Load.Retention) continue;
                     // The session expires after twelve hours. Reopen it once
                     // at the midpoint, keeping the same live server and reader.
                     if (step == 2) await RuntimeChecks.RenewSession(server, http);
@@ -99,6 +107,7 @@ internal static partial class ConcurrentHistory
                     if (state.GetProperty("error").ValueKind != JsonValueKind.Null)
                         throw new Exception("Scheduled retention failed");
                     var keep = days + 2 - 3 * step;
+                    var window = Stopwatch.GetTimestamp();
                     using var response = await http.PostAsJsonAsync(Retention, new
                     {
                         policy = new HistoryPolicy(true, 0, keep, 0), confirm = true,
@@ -115,6 +124,7 @@ internal static partial class ConcurrentHistory
                             Stopwatch.GetElapsedTime(start) > TimeSpan.FromMinutes(2))
                             throw new Exception("Steady cleanup failed or timed out");
                     } while (state.GetProperty("running").GetBoolean());
+                    windows.Add((window, Stopwatch.GetTimestamp()));
                     await Read();
                     // Allow for one UTC date change since the synthetic ledger was created.
                     if (remaining < keep - 3 || remaining > keep - 2 ||
@@ -130,8 +140,10 @@ internal static partial class ConcurrentHistory
             clock.Stop();
             expected = JsonSerializer.Serialize(await Read());
             if (submitted != previous || submitted != writes.Count || expected != JsonSerializer.Serialize(ledger.Query(query)) ||
-                server.RustHistory is not { Starts: 1, Failures: 0 } rust || rust.Reads != reads)
-                throw new Exception("Reader restarted, fell back, or disagreed with C#");
+                load != Load.Retention && remaining != days)
+                throw new Exception("Unexpected steady history or retention boundary");
+            if (binary is not null && (server.RustHistory is not { Starts: 1, Failures: 0 } rust || rust.Reads != reads))
+                throw new Exception("Reader restarted or fell back");
         }
         using var reopened = new ScopeLedger(db);
         if (expected != JsonSerializer.Serialize(reopened.Query(query)) ||
@@ -144,11 +156,15 @@ internal static partial class ConcurrentHistory
         var latency = writes.Select(w => w.Ms).ToList();
         var peak = writes.MaxBy(w => w.Ms);
         var p = peak.Profile;
-        Console.WriteLine($"PASS: steady {clock.Elapsed.TotalSeconds:F1} s, {submitted} writes, {reads} HTTP reads, " +
-            $"3 cleanups, {remaining} historical dates retained, write p50/p95/max {Quantile(latency, 50):F2}/" +
+        bool During(Write w) => windows.Any(window => w.Start >= window.Start && w.Start < window.End);
+        var label = probe is null ? "steady" : $"write-probe {(binary is null ? "default" : "rust")} {load}";
+        var memory = load == Load.Writer ? "" : $", sampled peak WAL {peakWal / 1048576.0:F2} MiB";
+        if (binary is not null && load != Load.Writer) memory += $", reader {peakReader / 1048576.0:F1} MiB";
+        Console.WriteLine($"PASS: {label} {clock.Elapsed.TotalSeconds:F1} s, {submitted} writes, {reads} HTTP reads incl. final check, " +
+            $"{windows.Count} cleanups, {remaining} historical dates retained, write p50/p95/max {Quantile(latency, 50):F2}/" +
             $"{Quantile(latency, 95):F2}/{peak.Ms:F2} ms, {PhaseTails(writes)}, " +
             $"slowest gate/begin/body/commit {p.Gate.TotalMilliseconds:F2}/{p.Begin.TotalMilliseconds:F2}/" +
             $"{p.Body.TotalMilliseconds:F2}/{p.Commit.TotalMilliseconds:F2} ms ({Detail(peak)}), " +
-            $"sampled peak WAL {peakWal / 1048576.0:F2} MiB, reader {peakReader / 1048576.0:F1} MiB, reopen and replay verified.");
+            $"peak in cleanup {During(peak)}, {Spikes(writes, During)}{memory}, reopen and replay verified.");
     }
 }
