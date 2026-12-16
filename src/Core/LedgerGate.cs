@@ -8,6 +8,10 @@ namespace V2rayNMonitor.Core;
 internal sealed class LedgerGate
 {
     private int waiting;
+    // Checkpoints are serialized by Maintenance. Even epochs are idle, odd
+    // epochs span exactly one SQLite checkpoint call (excluding retry sleeps).
+    internal int CheckpointEpoch;
+    internal int ReadEpoch() => Volatile.Read(ref CheckpointEpoch);
     private long lastCollection;
     private readonly TimeProvider clock;
     internal string? WalPath { get; }
@@ -18,11 +22,12 @@ internal sealed class LedgerGate
 
     // Only the writer holding this monitor can signal. One outstanding wake is
     // sufficient even when a slow checkpoint spans multiple commits.
-    internal TimeSpan Commit(SqliteTransaction transaction)
+    internal TimeSpan Commit(SqliteTransaction transaction, ScopeWriteProfile? profile = null)
     {
         var start = Stopwatch.GetTimestamp();
         transaction.Commit();
         var elapsed = Stopwatch.GetElapsedTime(start);
+        if (profile is not null) profile.EndEpoch = ReadEpoch();
         CollectionCommits++;
         lastCollection = clock.GetTimestamp();
         if (CheckpointWake is { CurrentCount: 0 } wake) wake.Release();

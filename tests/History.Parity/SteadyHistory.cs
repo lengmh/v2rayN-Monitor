@@ -24,8 +24,8 @@ internal static partial class ConcurrentHistory
         var remaining = days;
         long peakWal = 0, peakReader = 0;
         var latency = new List<double>();
-        var waits = new List<double>();
-        var commits = new List<double>();
+        double maxWait = 0, maxCommit = 0, peakMs = 0;
+        ScopeWriteProfile? peak = null;
         string expected;
         var clock = new Stopwatch();
         await using (var server = await MonitorServer.StartAsync(root, Directory.CreateDirectory(Path.Combine(root, "web")).FullName,
@@ -49,15 +49,17 @@ internal static partial class ConcurrentHistory
                     {
                         var batch = Batch(today, i);
                         var start = Stopwatch.GetTimestamp();
-                        var result = ScopeCollector.Commit(ledger, batch, out var gate, out var commit);
+                        var result = ScopeCollector.Commit(ledger, batch, out var profile);
+                        var elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                         if (result.Status != "committed" || result.Scopes.Count != 2 ||
                             result.Scopes.Values.Any(x => x != (i == 0 ? "baseline" : "recorded")))
                             throw new Exception("Steady collector lost continuity");
                         if (i > 0)
                         {
-                            latency.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
-                            waits.Add(gate.TotalMilliseconds);
-                            commits.Add(commit.TotalMilliseconds);
+                            latency.Add(elapsed);
+                            maxWait = Math.Max(maxWait, profile.Gate.TotalMilliseconds);
+                            maxCommit = Math.Max(maxCommit, profile.Commit.TotalMilliseconds);
+                            if (elapsed > peakMs) { peakMs = elapsed; peak = profile; }
                         }
                         Volatile.Write(ref submitted, i);
                         if (i == 1) ready.TrySetResult();
@@ -155,7 +157,9 @@ internal static partial class ConcurrentHistory
             throw new Exception("Steady history failed to resume");
         Console.WriteLine($"PASS: steady {clock.Elapsed.TotalSeconds:F1} s, {submitted} writes, {reads} HTTP reads, " +
             $"3 cleanups, {remaining} historical dates retained, write p50/p95/max {Quantile(latency, 50):F2}/" +
-            $"{Quantile(latency, 95):F2}/{latency.Max():F2} ms, max gate {waits.Max():F2} ms, max commit {commits.Max():F2} ms, " +
+            $"{Quantile(latency, 95):F2}/{peakMs:F2} ms, max gate {maxWait:F2} ms, max commit {maxCommit:F2} ms, " +
+            $"slowest gate/begin/body/commit {peak!.Gate.TotalMilliseconds:F2}/{peak.Begin.TotalMilliseconds:F2}/" +
+            $"{peak.Body.TotalMilliseconds:F2}/{peak.Commit.TotalMilliseconds:F2} ms ({Detail(peak)}), " +
             $"sampled peak WAL {peakWal / 1048576.0:F2} MiB, reader {peakReader / 1048576.0:F1} MiB, reopen and replay verified.");
     }
 }

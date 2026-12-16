@@ -287,7 +287,7 @@ public sealed class HistoryRetention
     // PASSIVE copies available WAL pages without taking the writer lock. A reader
     // may still pin a large cleanup backlog. Give it a bounded chance to finish
     // before re-enabling auto-checkpoint on the collector. Never chase new writes.
-    private static void Checkpoint(SqliteConnection? wal, CancellationToken token, bool finish = false)
+    private void Checkpoint(SqliteConnection? wal, CancellationToken token, bool finish = false)
     {
         if (wal is null) return;
         using var command = wal.CreateCommand();
@@ -298,18 +298,23 @@ public sealed class HistoryRetention
         {
             token.ThrowIfCancellationRequested();
             long frames, copied;
-            using (var result = command.ExecuteReader())
+            Interlocked.Increment(ref gate.CheckpointEpoch);
+            try
             {
+                using var result = command.ExecuteReader();
                 if (!result.Read() || !finish || result.GetInt64(0) != 0) return;
                 frames = result.GetInt64(1);
                 copied = result.GetInt64(2);
             }
+            finally { Interlocked.Increment(ref gate.CheckpointEpoch); }
             if (frames < 0) return;
             if (copied == frames)
             {
                 // No pending backfill. Skip truncation if another reader or writer is active.
                 command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
-                command.ExecuteNonQuery();
+                Interlocked.Increment(ref gate.CheckpointEpoch);
+                try { command.ExecuteNonQuery(); }
+                finally { Interlocked.Increment(ref gate.CheckpointEpoch); }
                 return;
             }
             target ??= frames;

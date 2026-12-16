@@ -101,7 +101,7 @@ public sealed partial class ScopeLedger : IDisposable
     public ScopeCommit Accept(ScopeBatch batch) => Accept(batch, false, out _, out _, out _, out _);
 
     internal ScopeCommit Accept(ScopeBatch batch, bool completeDirectory, out TimeSpan gateWait, out TimeSpan commitTime,
-        out TimeSpan beginTime, out TimeSpan bodyTime)
+        out TimeSpan beginTime, out TimeSpan bodyTime, ScopeWriteProfile? profile = null)
     {
         commitTime = bodyTime = TimeSpan.Zero;
         ArgumentNullException.ThrowIfNull(batch);
@@ -125,16 +125,27 @@ public sealed partial class ScopeLedger : IDisposable
         var retired = completeDirectory ? [] : batch.RetiredScopeIds.Order().ToArray();
         if (retired.Any(x => x <= 0) || retired.Distinct().Count() != retired.Length)
             throw new ArgumentException("Invalid retirement list.", nameof(batch));
+        // Parsing names, rates and merge keys needs no database state.
+        var snapshots = display is null ? null : readings.Select(reading =>
+        {
+            if (reading.UnavailableReason is not null) return null;
+            var scope = reading.Scope;
+            return TrafficDisplayStore.Capture(scope.Basis,
+                scope.NodeId is null ? null : Key(batch.InstanceId, scope.NodeId),
+                scope.CapturedName ?? (scope.NodeId is null ? null : new(scope.Name)));
+        }).ToArray();
         var at = batch.At.UtcTicks;
         var waiting = Stopwatch.GetTimestamp();
         using (gate.Collect())
         {
             gateWait = Stopwatch.GetElapsedTime(waiting);
             ThrowIfDisposed();
+            profile?.Start(connection);
             var begin = Stopwatch.GetTimestamp();
             using var transaction = connection.BeginTransaction();
             var body = Stopwatch.GetTimestamp();
             beginTime = Stopwatch.GetElapsedTime(begin, body);
+            var startEpoch = profile is null ? 0 : gate.ReadEpoch();
             // The unique identity index covers all four columns. Read only this
             // instance, once, in the same snapshot used for replay detection.
             var omitted = new List<long>();
@@ -166,7 +177,9 @@ public sealed partial class ScopeLedger : IDisposable
             // unavailable-first and already-invalid ones, and no foreign IDs.
             if (!completeDirectory && !omitted.SequenceEqual(retired))
                 throw new ArgumentException("The complete directory must explicitly retire every omitted cursor.", nameof(batch));
+            var registering = profile is null ? 0 : Stopwatch.GetTimestamp();
             var ids = readings.Select(x => Register(transaction, batch.InstanceId, x.Scope)).ToArray();
+            var loading = profile is null ? 0 : Stopwatch.GetTimestamp();
             var known = new Dictionary<long, Cursor>();
             using (var command = Command(transaction, """
                 SELECT c.scope_id,c.session_id,c.generation,c.at_ticks,c.upload,c.download,c.interrupted,c.continuity_valid
@@ -183,6 +196,12 @@ public sealed partial class ScopeLedger : IDisposable
             {
                 Gap(transaction, id, known.TryGetValue(id, out var cursor) ? cursor.At : at, at, "scope_retired", true);
                 Execute(transaction, "UPDATE scope_cursors SET interrupted=1,continuity_valid=0 WHERE scope_id=$id;", ("$id", id));
+            }
+            if (profile is not null)
+            {
+                profile.Directory = Stopwatch.GetElapsedTime(body, registering);
+                profile.Registration = Stopwatch.GetElapsedTime(registering, loading);
+                profile.CursorLoad = Stopwatch.GetElapsedTime(loading);
             }
             var statuses = new Dictionary<long, string>();
             for (var i = 0; i < readings.Length; i++)
@@ -203,11 +222,9 @@ public sealed partial class ScopeLedger : IDisposable
                     continue;
                 }
                 var status = "baseline";
-                var scope = reading.Scope;
-                var snapshot = TrafficDisplayStore.Capture(scope.Basis,
-                    scope.NodeId is null ? null : Key(batch.InstanceId, scope.NodeId),
-                    scope.CapturedName ?? (scope.NodeId is null ? null : new(scope.Name)));
-                var captured = display?.Observe(transaction, "scope:" + id, snapshot, at, previous?.At);
+                var observing = profile is null ? 0 : Stopwatch.GetTimestamp();
+                var captured = display?.Observe(transaction, "scope:" + id, snapshots![i], at, previous?.At);
+                if (profile is not null) profile.DisplayCursor += Stopwatch.GetElapsedTime(observing);
                 var continuous = previous is not null && previous.Valid && !reading.InvalidateContinuity &&
                     previous.Session == batch.SessionId && previous.Generation == batch.Generation;
                 var reset = previous is not null && (reading.Upload!.Value < previous.Upload || reading.Download!.Value < previous.Download);
@@ -229,7 +246,13 @@ public sealed partial class ScopeLedger : IDisposable
                         if (!previous.Interrupted) Gap(transaction, id, previous.At, at, "long_interval");
                         status = "unallocated";
                     }
-                    else { Allocate(transaction, previous.At, at, id, up, down, captured); status = "recorded"; }
+                    else
+                    {
+                        var allocating = profile is null ? 0 : Stopwatch.GetTimestamp();
+                        Allocate(transaction, previous.At, at, id, up, down, captured);
+                        if (profile is not null) profile.Allocation += Stopwatch.GetElapsedTime(allocating);
+                        status = "recorded";
+                    }
                 }
                 Execute(transaction, """
                     INSERT INTO scope_cursors(scope_id,session_id,generation,at_ticks,upload,download,interrupted,continuity_valid)
@@ -253,8 +276,10 @@ public sealed partial class ScopeLedger : IDisposable
                 UPDATE scope_gaps SET end_ticks=MAX(end_ticks,$at),is_open=0
                 WHERE scope_id IS NULL AND origin='collector' AND is_open=1;
                 """, ("$at", at));
+            var commitEpoch = profile is null ? 0 : gate.ReadEpoch();
             bodyTime = Stopwatch.GetElapsedTime(body);
-            commitTime = gate.Commit(transaction);
+            commitTime = gate.Commit(transaction, profile);
+            profile?.Finish(connection, startEpoch, commitEpoch);
             return new("committed", statuses);
         }
     }
@@ -760,6 +785,19 @@ public sealed partial class ScopeLedger : IDisposable
     private long Register(SqliteTransaction transaction, string instance, MeasurementScope scope)
     {
         var nodeKey = scope.NodeId is null ? null : Key(instance, scope.NodeId);
+        // A stable directory needs no writes. Verify the association inside the
+        // current transaction, including the node's original instance and ID.
+        using (var existing = Command(transaction, """
+            SELECT scope_id FROM measurement_scopes
+            WHERE instance_id=$instance AND basis=$basis AND identity_kind=$kind AND identity_value=$value
+              AND name=$name AND outbound_tag IS $tag AND node_key IS $key
+              AND ($key IS NULL OR EXISTS (
+                  SELECT 1 FROM nodes WHERE node_key=$key AND instance_id=$instance AND node_id=$node));
+            """, ("$instance", instance), ("$basis", scope.Basis), ("$kind", scope.IdentityKind),
+            ("$value", scope.IdentityValue), ("$name", scope.Name), ("$tag", scope.OutboundTag),
+            ("$key", nodeKey), ("$node", scope.NodeId)))
+            if (existing.ExecuteScalar() is long id) return id;
+
         if (nodeKey is not null)
             Execute(transaction, """
                 INSERT INTO nodes(node_key,instance_id,node_id,name) VALUES($key,$instance,$node,$name)
@@ -798,18 +836,18 @@ public sealed partial class ScopeLedger : IDisposable
             var cumulativeUp = to == end ? upload : (long)((BigInteger)upload * (to - start) / (end - start));
             var cumulativeDown = to == end ? download : (long)((BigInteger)download * (to - start) / (end - start));
             var sliceUp = cumulativeUp - allocatedUp; var sliceDown = cumulativeDown - allocatedDown;
-            long oldUp = 0, oldDown = 0;
-            using (var command = Command(transaction,
-                "SELECT upload,download FROM scope_minutes WHERE start_ticks=$at AND scope_id=$id;", ("$at", minute), ("$id", id)))
-            using (var reader = command.ExecuteReader())
-                if (reader.Read()) { oldUp = reader.GetInt64(0); oldDown = reader.GetInt64(1); }
-            Execute(transaction, """
+            // Guard each slice before addition to keep counters as signed
+            // integers. A suppressed update aborts the whole collector batch.
+            using var update = Command(transaction, """
                 INSERT INTO scope_minutes(start_ticks,scope_id,upload,download,approximate,synthetic)
                 VALUES($at,$id,$up,$down,$approximate,0)
-                ON CONFLICT(start_ticks,scope_id) DO UPDATE SET upload=excluded.upload,download=excluded.download,
-                    approximate=MAX(scope_minutes.approximate,excluded.approximate);
-                """, ("$at", minute), ("$id", id), ("$up", checked(oldUp + sliceUp)),
-                ("$down", checked(oldDown + sliceDown)), ("$approximate", approximate ? 1 : 0));
+                ON CONFLICT(start_ticks,scope_id) DO UPDATE SET
+                    upload=upload+excluded.upload, download=download+excluded.download,
+                    approximate=MAX(scope_minutes.approximate,excluded.approximate)
+                WHERE upload<=9223372036854775807-excluded.upload AND download<=9223372036854775807-excluded.download;
+                """, ("$at", minute), ("$id", id), ("$up", sliceUp), ("$down", sliceDown),
+                ("$approximate", approximate ? 1 : 0));
+            if (update.ExecuteNonQuery() != 1) throw new OverflowException("Minute byte sum exceeds Int64.");
             display?.Add(transaction, "scope:" + id, minute, minute + Minute, sliceUp, sliceDown, captured);
             allocatedUp = cumulativeUp; allocatedDown = cumulativeDown; from = to;
         }

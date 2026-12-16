@@ -10,7 +10,17 @@ internal static partial class ConcurrentHistory
 {
     private const string Retention = "/api/retention";
     private const int RowsPerDay = 3 * 1440;
-    private readonly record struct Write(long Start, double Ms, double WaitMs, double CommitMs, double BeginMs, double BodyMs);
+    private readonly record struct Write(long Start, double Ms, ScopeWriteProfile Profile);
+
+    private static string Detail(ScopeWriteProfile p)
+    {
+        if (p.Remaining < TimeSpan.Zero) throw new Exception("Overlapping transaction timings");
+        return $"body directory/register/load/display/allocate/rest {p.Directory.TotalMilliseconds:F2}/" +
+            $"{p.Registration.TotalMilliseconds:F2}/{p.CursorLoad.TotalMilliseconds:F2}/{p.DisplayCursor.TotalMilliseconds:F2}/" +
+            $"{p.Allocation.TotalMilliseconds:F2}/{p.Remaining.TotalMilliseconds:F2} ms, " +
+            $"cache misses/written pages {p.CacheMisses}/{p.PagesWritten}, " +
+            $"checkpoint overlap body/commit {p.BodyDuringCheckpoint}/{p.CommitDuringCheckpoint}";
+    }
 
     internal static async Task Run(string root, string binary, Action<string, DateTimeOffset, int, bool> seed, bool extended,
         bool paced = false)
@@ -83,14 +93,12 @@ internal static partial class ConcurrentHistory
                     {
                         var batch = Batch(today, i);
                         var clock = Stopwatch.GetTimestamp();
-                        var commit = ScopeCollector.Commit(ledger, batch, out var wait, out var committing,
-                            out var begin, out var body);
+                        var commit = ScopeCollector.Commit(ledger, batch, out var profile);
                         var elapsed = Stopwatch.GetElapsedTime(clock).TotalMilliseconds;
                         if (commit.Status != "committed" || commit.Scopes.Count != 2 ||
                             commit.Scopes.Values.Any(status => status != (i == 0 ? "baseline" : "recorded")))
                             throw new Exception("Lost a sample while reading or removing old days");
-                        if (i > 0) writes.Add(new(clock, elapsed, wait.TotalMilliseconds, committing.TotalMilliseconds,
-                            begin.TotalMilliseconds, body.TotalMilliseconds));
+                        if (i > 0) writes.Add(new(clock, elapsed, profile));
                         Volatile.Write(ref submitted, i);
                         if (i == 1) ready.TrySetResult();
                         if (stop.Token.WaitHandle.WaitOne(paced ? 1000 : 5)) break;
@@ -164,12 +172,14 @@ internal static partial class ConcurrentHistory
                 if (values.Count == 0) return "n/a";
                 // Attribute the same slowest write, never sum unrelated maxima.
                 var peak = values.MaxBy(w => w.Ms);
-                var other = peak.Ms - peak.WaitMs - peak.CommitMs;
-                var outside = other - peak.BeginMs - peak.BodyMs;
+                var p = peak.Profile;
+                var other = peak.Ms - p.Gate.TotalMilliseconds - p.Commit.TotalMilliseconds;
+                var outside = other - p.Begin.TotalMilliseconds - p.Body.TotalMilliseconds;
                 if (outside < -0.001) throw new Exception("Overlapping write timings");
                 return $"{Quantile(values.Select(w => w.Ms).ToList(), 95):F2}/{peak.Ms:F2} ms " +
-                    $"(peak gate/commit/other {peak.WaitMs:F2}/{peak.CommitMs:F2}/{Math.Max(0, other):F2} ms) " +
-                    $"(other begin/body/outside {peak.BeginMs:F2}/{peak.BodyMs:F2}/{Math.Max(0, outside):F2} ms)";
+                    $"(peak gate/commit/other {p.Gate.TotalMilliseconds:F2}/{p.Commit.TotalMilliseconds:F2}/{Math.Max(0, other):F2} ms) " +
+                    $"(other begin/body/outside {p.Begin.TotalMilliseconds:F2}/{p.Body.TotalMilliseconds:F2}/{Math.Max(0, outside):F2} ms) " +
+                    $"({Detail(p)})";
             }
             var completed = server.LastCleanup ?? throw new Exception("Missing cleanup measurements");
             Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, " +

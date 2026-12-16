@@ -144,6 +144,19 @@ public static class ScopeCollector
         out TimeSpan gateWait, out TimeSpan commitTime, out TimeSpan beginTime, out TimeSpan bodyTime) =>
         ledger.Accept(completeDirectory, true, out gateWait, out commitTime, out beginTime, out bodyTime);
 
+    // Explicit diagnostics for the synthetic harness. Normal collection never
+    // samples SQLite counters or keeps a trace of user traffic.
+    public static ScopeCommit Commit(ScopeLedger ledger, ScopeBatch completeDirectory, out ScopeWriteProfile profile)
+    {
+        profile = new();
+        var result = ledger.Accept(completeDirectory, true, out var wait, out var commit, out var begin, out var body, profile);
+        profile.Gate = wait;
+        profile.Begin = begin;
+        profile.Body = body;
+        profile.Commit = commit;
+        return result;
+    }
+
     /// <summary>Display-only rate between two committed batches, never a source for accounting.</summary>
     public static (string? Upload, string? Download) Rates(ScopeBatch? previous, ScopeBatch current)
     {

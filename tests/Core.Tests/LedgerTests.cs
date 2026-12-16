@@ -1600,6 +1600,66 @@ public sealed class LedgerTests : IDisposable
     }
 
     [Fact]
+    public void StableScopeSkipsRegistrationWritesAndRechecksStoredAssociations()
+    {
+        using var ledger = ScopeLedger.CreateNew(Database, true, true);
+        ledger.Accept(Batch(0, Reading("a", 0)));
+        RunSql("""
+            CREATE TRIGGER reject_redundant_update BEFORE UPDATE ON measurement_scopes
+            WHEN OLD.name IS NEW.name AND OLD.outbound_tag IS NEW.outbound_tag
+            BEGIN SELECT RAISE(ABORT,'redundant registration'); END;
+            """);
+        ledger.Accept(Batch(1, Reading("a", 5)));
+        var renamed = Member() with { Name = "Renamed", OutboundTag = "fixture-new" };
+        ledger.Accept(Batch(2, new ScopeReading(renamed, 8, 2)));
+        var stored = Assert.Single(ledger.GetScopes("actual_member"));
+        Assert.Equal(renamed.Name, stored.Scope.Name);
+        Assert.Equal(renamed.OutboundTag, stored.Scope.OutboundTag);
+        RunSql("UPDATE nodes SET node_id='unrelated';");
+        var next = Batch(3, new ScopeReading(renamed, 12, 4));
+        Assert.Throws<InvalidOperationException>(() => ledger.Accept(next));
+        RunSql("UPDATE nodes SET node_id='a';");
+        Assert.Equal("committed", ledger.Accept(next).Status);
+        Assert.Equal("12", ledger.Query(ScopeAll()).Upload);
+    }
+
+    [Fact]
+    public void WriteMeasurementsBelongToTheCommittedBatchAndNeverLeakIntoReplay()
+    {
+        using var ledger = ScopeLedger.CreateNew(Database, true, true);
+        ScopeCollector.Commit(ledger, Batch(0, Reading("a", 0)));
+        var batch = Batch(1, Reading("a", 10, 1));
+        var result = ScopeCollector.Commit(ledger, batch, out var timing);
+        Assert.Equal("committed", result.Status);
+        Assert.True(timing.Remaining >= TimeSpan.Zero);
+        Assert.True(timing.Allocation > TimeSpan.Zero);
+        Assert.True(timing.CacheMisses >= 0);
+        Assert.True(timing.PagesWritten > 0);
+        Assert.False(timing.BodyDuringCheckpoint);
+        Assert.False(timing.CommitDuringCheckpoint);
+        Assert.Equal("duplicate", ScopeCollector.Commit(ledger, batch, out var replay).Status);
+        Assert.Null(replay.PagesWritten);
+        Assert.Null(replay.CacheMisses);
+        Assert.Equal(TimeSpan.Zero, replay.Commit);
+    }
+
+    [Fact]
+    public void MinuteDownloadOverflowRollsBackDisplayAndBatchWatermark()
+    {
+        using var ledger = ScopeLedger.CreateNew(Database, true, true);
+        ledger.Accept(Batch(0, Reading("a", 0)));
+        ledger.Accept(Batch(1, Reading("a", 9, 2)));
+        RunSql("UPDATE scope_minutes SET download=9223372036854775807;");
+        var next = Batch(2, Reading("a", 10, 3));
+        Assert.Throws<OverflowException>(() => ledger.Accept(next));
+        Assert.Equal(9L, SummaryScalar("SELECT upload FROM scope_minutes"));
+        Assert.Equal(Epoch.AddSeconds(1).UtcTicks, SummaryScalar("SELECT at_ticks FROM ui_display_cursors"));
+        RunSql("UPDATE scope_minutes SET download=2;");
+        Assert.Equal("committed", ledger.Accept(next).Status);
+        Assert.Equal("3", ledger.Query(ScopeAll()).Download);
+    }
+
+    [Fact]
     public void ScopeMinuteUsesOnlyTheSliceForCheckedAdditionAndTrueOverflowRollsBackTheBatch()
     {
         using var ledger = ScopeLedger.CreateNew(Database);
