@@ -12,7 +12,9 @@ internal sealed class LedgerGate
     // epochs span exactly one SQLite checkpoint call (excluding retry sleeps).
     internal int CheckpointEpoch;
     internal int ReadEpoch() => Volatile.Read(ref CheckpointEpoch);
+    private static readonly TimeSpan EarlyWindow = TimeSpan.FromMilliseconds(250);
     private long lastCollection;
+    private bool slowCommit;
     private readonly TimeProvider clock;
     internal string? WalPath { get; }
     internal object Readers { get; } = new();
@@ -24,12 +26,13 @@ internal sealed class LedgerGate
     // sufficient even when a slow checkpoint spans multiple commits.
     internal TimeSpan Commit(SqliteTransaction transaction, ScopeWriteProfile? profile = null)
     {
-        var start = Stopwatch.GetTimestamp();
+        var start = clock.GetTimestamp();
         transaction.Commit();
-        var elapsed = Stopwatch.GetElapsedTime(start);
-        if (profile is not null) profile.EndEpoch = ReadEpoch();
-        CollectionCommits++;
         lastCollection = clock.GetTimestamp();
+        if (profile is not null) profile.EndEpoch = ReadEpoch();
+        var elapsed = clock.GetElapsedTime(start, lastCollection);
+        slowCommit = elapsed >= EarlyWindow;
+        CollectionCommits++;
         if (CheckpointWake is { CurrentCount: 0 } wake) wake.Release();
         return elapsed;
     }
@@ -82,21 +85,23 @@ internal sealed class LedgerGate
     private TimeSpan? CollectionAge => CheckpointWake is not null && CollectionCommits != 0
         ? clock.GetElapsedTime(lastCollection) : null;
     internal bool RecentCollection => CollectionAge < TimeSpan.FromMilliseconds(1500);
-    internal bool NearNextCollection => CollectionAge is { } age &&
-        age >= TimeSpan.FromMilliseconds(250) && age < TimeSpan.FromMilliseconds(1500);
+    // A commit that itself took the entire early window is a poor signal
+    // to start deleting a day immediately. Give a faster sample a chance,
+    // sharing the same bounded wait even if more slow commits arrive.
+    internal bool DelayMaintenance => CollectionAge is { } age &&
+        age < TimeSpan.FromMilliseconds(1500) && (slowCommit || age >= EarlyWindow);
 
-    internal bool WaitForWindow(CancellationToken token)
+    internal bool WaitForWindow(CancellationToken token, ref int slowWaits)
     {
-        if (!NearNextCollection) return false;
-        var previous = CollectionCommits;
+        if (!DelayMaintenance) return false;
+        if (slowCommit) slowWaits++;
         var started = Stopwatch.GetTimestamp();
         do
         {
             token.ThrowIfCancellationRequested();
             Monitor.Wait(this, 25);
         }
-        while (previous == CollectionCommits && NearNextCollection &&
-            Stopwatch.GetElapsedTime(started) < TimeSpan.FromMilliseconds(1250));
+        while (DelayMaintenance && Stopwatch.GetElapsedTime(started) < TimeSpan.FromMilliseconds(1250));
         token.ThrowIfCancellationRequested();
         return true;
     }

@@ -173,23 +173,28 @@ public sealed class HistoryRetentionTests : IDisposable
     private sealed class CollectionClock : TimeProvider
     {
         public long Milliseconds;
+        public int FirstCommitMs;
         public readonly TaskCompletionSource Observed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public override long TimestampFrequency => 1000;
         public override long GetTimestamp()
         {
-            var now = Volatile.Read(ref Milliseconds);
-            if (now != 0) Observed.TrySetResult();
+            // Start the first commit before time zero and complete it at zero.
+            // A positive timestamp means maintenance is checking the window.
+            var now = Volatile.Read(ref Milliseconds) - Interlocked.Exchange(ref FirstCommitMs, 0);
+            if (now > 0) Observed.TrySetResult();
             return now;
         }
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task LateMaintenanceYieldsBeforeBeginningADayAndCanBeCancelled(bool cancel)
+    [InlineData(false, 0, 850)]
+    [InlineData(true, 0, 850)]
+    [InlineData(false, 600, 1)]
+    [InlineData(true, 600, 1)]
+    public async Task MaintenanceYieldsBeforeADayForNearSampleOrSlowCommit(bool cancel, int commitMs, int ageMs)
     {
         using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
-        var clock = new CollectionClock();
+        var clock = new CollectionClock { FirstCommitMs = commitMs };
         using var ledger = new ScopeLedger(PathOf(), clock);
         using var shutdown = new CancellationTokenSource();
         using var pause = new CancellationTokenSource();
@@ -201,7 +206,7 @@ public sealed class HistoryRetentionTests : IDisposable
         {
             ledger.Accept(Reading(0));
             Sql($"INSERT INTO scope_minutes VALUES({Today.AddDays(-2).UtcTicks},1,1,0,0,1)");
-            Volatile.Write(ref clock.Milliseconds, 850);
+            Volatile.Write(ref clock.Milliseconds, ageMs);
             var cleanup = Task.Run(() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token,
                 committed: _ => Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"))));
             await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -217,16 +222,44 @@ public sealed class HistoryRetentionTests : IDisposable
                 var result = await cleanup.WaitAsync(TimeSpan.FromSeconds(10));
                 Assert.Equal(1, result.Days);
                 Assert.True(result.WindowWait > TimeSpan.Zero);
+                Assert.Equal(commitMs > 0 ? 1 : 0, result.SlowCommitWaits);
                 Assert.Equal(1L, Sql("SELECT count(*) FROM scope_minutes"));
                 Assert.Equal(Today.UtcTicks, Sql("SELECT start_ticks FROM scope_minutes"));
                 var json = System.Text.Json.JsonSerializer.Serialize(result);
                 Assert.DoesNotContain("SlowestDay", json);
                 Assert.DoesNotContain("WindowWait", json);
+                Assert.DoesNotContain("SlowCommitWaits", json);
             }
         }
         finally
         {
             pause.Cancel();
+            shutdown.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Theory]
+    [InlineData(249, 1)]
+    [InlineData(600, 1500)]
+    public async Task FastOrStaleCommitDoesNotDelayMaintenance(int commitMs, int ageMs)
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        var clock = new CollectionClock { FirstCommitMs = commitMs };
+        using var ledger = new ScopeLedger(PathOf(), clock);
+        using var shutdown = new CancellationTokenSource();
+        var worker = ledger.Retention.RunCheckpointsAsync(shutdown.Token);
+        try
+        {
+            ledger.RecordGap(Today, "offline", false);
+            Sql($"INSERT INTO scope_gaps(start_ticks,end_ticks,reason,is_open,origin) VALUES({Today.AddDays(-3).UtcTicks},{Today.AddDays(-2).UtcTicks},'offline',0,'collector')");
+            Volatile.Write(ref clock.Milliseconds, ageMs);
+            var result = ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc);
+            Assert.Equal(1, result.Days);
+            Assert.Equal(TimeSpan.Zero, result.WindowWait);
+        }
+        finally
+        {
             shutdown.Cancel();
             await worker.WaitAsync(TimeSpan.FromSeconds(10));
         }

@@ -281,7 +281,8 @@ internal static partial class ConcurrentHistory
             $"(plan/begin/ranges/display/summaries/commit {d.Plan.TotalMilliseconds:F1}/{d.Begin.TotalMilliseconds:F1}/" +
             $"{d.Ranges.TotalMilliseconds:F1}/{d.Display.TotalMilliseconds:F1}/{d.Summaries.TotalMilliseconds:F1}/{d.Commit.TotalMilliseconds:F1} ms), " +
             $"max day commit {result.LongestDayCommit.TotalMilliseconds:F1} ms, " +
-            $"collection window wait {result.WindowWait.TotalMilliseconds:F1} ms";
+            $"collection window wait {result.WindowWait.TotalMilliseconds:F1} ms, " +
+            $"{result.SlowCommitWaits} waits after slow commits";
     }
 
     private static ScopeBatch Batch(DateTimeOffset day, int n)

@@ -41,6 +41,7 @@ public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int
     [JsonIgnore] public DayCleanupTiming SlowestDay { get; init; }
     [JsonIgnore] public TimeSpan LongestDayCommit { get; init; }
     [JsonIgnore] public TimeSpan WindowWait { get; init; }
+    [JsonIgnore] public int SlowCommitWaits { get; init; }
     [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
     [JsonIgnore] public int CheckpointCount { get; init; }
 }
@@ -185,6 +186,7 @@ public sealed class HistoryRetention
         var longest = default(DayCleanupTiming);
         var longestCommit = TimeSpan.Zero;
         var windowWait = TimeSpan.Zero;
+        var slowWaits = 0;
         var alreadyWaited = false;
         var checkpointTime = TimeSpan.Zero;
         var checkpoints = 0;
@@ -212,7 +214,7 @@ public sealed class HistoryRetention
                 // A long day can end just before the next sample. Let that
                 // sample commit before starting background disk I/O too.
                 var waiting = Stopwatch.GetTimestamp();
-                if (gate.WaitForWindow(cancellationToken)) windowWait += Stopwatch.GetElapsedTime(waiting);
+                if (gate.WaitForWindow(cancellationToken, ref slowWaits)) windowWait += Stopwatch.GetElapsedTime(waiting);
                 truncate = last && gate.CollectionCommits == initialCommits && !gate.RecentCollection;
             }
             var started = Stopwatch.GetTimestamp();
@@ -245,7 +247,7 @@ public sealed class HistoryRetention
                     !usage.OverLimit && !(day < plan.KeepFrom)) break;
                 var cutoff = Midnight(day.AddDays(1), zone);
                 var planned = Stopwatch.GetTimestamp();
-                if (!alreadyWaited && gate.WaitForWindow(cancellationToken))
+                if (!alreadyWaited && gate.WaitForWindow(cancellationToken, ref slowWaits))
                 {
                     // The writer gate was released. Recheck both quota and
                     // oldest interval before making any irreversible change.
@@ -324,7 +326,7 @@ public sealed class HistoryRetention
             lock (gate)
             {
                 gate.YieldToCollectors(cancellationToken);
-                if (gate.CollectionCommits != initialCommits || gate.NearNextCollection) break;
+                if (gate.CollectionCommits != initialCommits || gate.DelayMaintenance) break;
                 var before = usage.FreeBytes;
                 Execute($"PRAGMA incremental_vacuum({pagesPerBatch})");
                 usage = Usage(policy);
@@ -337,7 +339,7 @@ public sealed class HistoryRetention
         return new(plan.Usage, usage, days, through)
         {
             SlowestDay = longest, LongestDayCommit = longestCommit, WindowWait = windowWait,
-            CheckpointTime = checkpointTime, CheckpointCount = checkpoints
+            SlowCommitWaits = slowWaits, CheckpointTime = checkpointTime, CheckpointCount = checkpoints
         };
     }
 
