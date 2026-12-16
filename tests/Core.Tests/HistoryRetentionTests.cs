@@ -153,6 +153,76 @@ public sealed class HistoryRetentionTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LiveCheckpointsResumeAfterPinnedReaderAndRestoreWriterPolicy(bool scopes)
+    {
+        using IDisposable ledger = scopes ? ScopeLedger.CreateNew(PathOf(), true, true) : new Ledger(PathOf());
+        var cleaner = ledger is ScopeLedger multi ? multi.Retention : ((Ledger)ledger).Retention;
+        var writer = (SqliteConnection)ledger.GetType().GetField("connection",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+        using var command = writer.CreateCommand();
+        long Pragma(string sql)
+        {
+            command.CommandText = "PRAGMA " + sql;
+            return (long)command.ExecuteScalar()!;
+        }
+        async Task<long> Outstanding()
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (true)
+            {
+                // A busy probe has no valid counters. Never treat -1/-1 as caught up.
+                await Task.Delay(10, deadline.Token);
+                command.CommandText = "PRAGMA wal_checkpoint(NOOP)";
+                using var row = command.ExecuteReader();
+                Assert.True(row.Read());
+                if (row.GetInt64(0) == 0 && row.GetInt64(1) >= 0)
+                    return row.GetInt64(1) - row.GetInt64(2);
+            }
+        }
+        void Gap(int second)
+        {
+            if (ledger is ScopeLedger scope) scope.RecordGap(Today.AddSeconds(second), "offline", false);
+            else ((Ledger)ledger).RecordGap(Today.AddSeconds(second), "offline");
+        }
+        Assert.Equal(0L, Pragma("wal_checkpoint(TRUNCATE)"));
+        Assert.Equal(1L, Pragma("wal_autocheckpoint=1"));
+        using var stop = new CancellationTokenSource();
+        var worker = cleaner.RunCheckpointsAsync(stop.Token);
+        try
+        {
+            Assert.Equal(0L, Pragma("wal_autocheckpoint"));
+            using (var reader = new SqliteConnection(new SqliteConnectionStringBuilder
+                { DataSource = PathOf(), Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString()))
+            {
+                reader.Open();
+                using var pin = reader.BeginTransaction(deferred: true);
+                using var query = reader.CreateCommand();
+                query.Transaction = pin;
+                query.CommandText = "SELECT count(*) FROM nodes";
+                query.ExecuteScalar();
+                Gap(0);
+                Gap(1);
+                Assert.True(await Outstanding() > 0);
+            }
+            Gap(2);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (await Outstanding() != 0) deadline.Token.ThrowIfCancellationRequested();
+            Assert.False(worker.IsCompleted);
+        }
+        finally
+        {
+            stop.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Equal(1L, Pragma("wal_autocheckpoint"));
+        Assert.Equal(2L, Pragma("synchronous"));
+        Gap(3);
+        Assert.Equal("ok", Sql("PRAGMA integrity_check"));
+    }
+
+    [Theory]
     [InlineData("complete")]
     [InlineData("cancel")]
     [InlineData("failure")]

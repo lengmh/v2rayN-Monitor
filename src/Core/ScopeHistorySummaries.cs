@@ -179,7 +179,15 @@ public sealed partial class ScopeLedger
                         var day = DayStart(r.Start);
                         counts[day] = counts.GetValueOrDefault(day) + 1;
                     }
-                    else if (Details.Count < 50) Details.Add(ToDetail(rank, r, projection, value));
+                    else if (Details.Count < 50 || rank.CompareTo(Details[^1].Rank) < 0)
+                    {
+                        // The index visits tied scopes in descending order. Keep
+                        // just the first page in the public order, including ties.
+                        var pos = Details.Count;
+                        while (pos > 0 && rank.CompareTo(Details[pos - 1].Rank) < 0) pos--;
+                        Details.Insert(pos, ToDetail(rank, r, projection, value));
+                        if (Details.Count > 50) Details.RemoveAt(50);
+                    }
                 }
                 var recovery = r.Kind == 1;
                 if (recovery && (r.Start < query.Start.UtcTicks || r.End > query.End.UtcTicks)) { Partial.Add(up, down); return; }
@@ -313,8 +321,9 @@ public sealed partial class ScopeLedger
         }
         private List<Entry> Entries(SqliteConnection db, SqliteTransaction tx, long start, long end, CancellationToken cancellationToken)
         {
-            // A missing revision row is not evidence of an empty date. A bounded
-            // calendar (one year at most) lets SQLite seek only absent days.
+            // Retention keeps revision rows to fence off stale publishers. Only
+            // days with source minutes may populate the cache. Recovery is read
+            // separately, even on days with no minutes.
             const string calendar = """
                 WITH RECURSIVE dates(day) AS (
                     SELECT $start UNION ALL SELECT day+$step FROM dates WHERE day+$step<$end
@@ -324,7 +333,7 @@ public sealed partial class ScopeLedger
                 SELECT dates.day,coalesce(d.revision,0),c.revision,c.rule,c.payload,c.sha256
                 FROM dates LEFT JOIN history_summary_days d ON d.day=dates.day
                 LEFT JOIN history_summary_cache c ON c.day=d.day
-                WHERE d.day IS NOT NULL OR
+                WHERE
                 """;
             const string uncached = "SELECT day,0,NULL,NULL,NULL,NULL FROM dates WHERE";
             const string minutes = """
@@ -348,10 +357,12 @@ public sealed partial class ScopeLedger
             var projections = new Dictionary<long, ScopeProjection>();
             var snapshots = new Dictionary<string, TrafficDisplayStore.Snapshot>(StringComparer.Ordinal);
             var rates = new Dictionary<string, BigInteger>(StringComparer.Ordinal);
-            List<TrafficDisplayStore.Part> values = [];
+            List<(long Row, TrafficDisplayStore.Part Value)> values = [];
+            List<TrafficDisplayStore.Part> ordered = [];
             using var cmd = Cmd(db, tx, $"""
                 WITH coverage AS MATERIALIZED (
                     SELECT scope_id,start_ticks,end_ticks FROM scope_gaps WHERE reason='uncollected_outbounds'
+                        AND start_ticks<$end AND end_ticks>$start
                 )
                 SELECT m.start_ticks,m.scope_id,m.upload,m.download,m.synthetic,m.approximate,
                     EXISTS(SELECT 1 FROM coverage g WHERE g.scope_id=m.scope_id
@@ -364,7 +375,7 @@ public sealed partial class ScopeLedger
                 WHERE s.basis IN ('actual_member','legacy_proxy') AND m.start_ticks>=$start AND m.start_ticks<$end
                     AND ($id IS NULL OR m.scope_id=$id)
                     AND ($ids IS NULL OR m.scope_id IN (SELECT value FROM json_each($ids)))
-                ORDER BY m.start_ticks DESC,m.scope_id,d.rowid;
+                ORDER BY m.start_ticks DESC,m.scope_id DESC;
                 """, ("$start", day), ("$end", day + Day), ("$id", query.ScopeId),
                 ("$ids", query.ScopeIds is null ? null : JsonSerializer.Serialize(query.ScopeIds)));
             using var reader = cmd.ExecuteReader();
@@ -391,13 +402,25 @@ public sealed partial class ScopeLedger
                         if (!snapshots.TryGetValue(json, out var snapshot))
                             snapshots.Add(json, snapshot = JsonSerializer.Deserialize<TrafficDisplayStore.Snapshot>(json)
                                 ?? throw new InvalidOperationException("Invalid stored display snapshot."));
-                        values.Add(new(snapshot, reader.GetInt64(13), reader.GetInt64(14)));
+                        values.Add((reader.GetInt64(11), new(snapshot, reader.GetInt64(13), reader.GetInt64(14))));
                         displayRows++;
                     }
                     more = reader.Read();
                 } while (more && reader.GetInt64(0) == at && reader.GetInt64(1) == id);
+                // A complete single snapshot is the common case. Avoid allocating
+                // two iterator state machines and boxing list enumerators per minute.
+                if (values.Count == 1 && values[0].Value.Upload == row.Upload && values[0].Value.Download == row.Download)
+                {
+                    var value = TrafficDisplayStore.Captured(values[0].Value, scope.MergeKey, rates);
+                    part.Add(new(row, 0), scope, WithHistoricalName(value, scope), 0);
+                    continue;
+                }
+                // Only split minutes need the insertion order of display records.
+                if (values.Count > 1) values.Sort(static (a, b) => a.Row.CompareTo(b.Row));
+                ordered.Clear();
+                foreach (var entry in values) ordered.Add(entry.Value);
                 var index = 0;
-                foreach (var value in ProjectParts(row, scope, values, rates))
+                foreach (var value in ProjectParts(row, scope, ordered, rates))
                     part.Add(new(row, 0), scope, value, index++);
             }
             return part.Save(day);

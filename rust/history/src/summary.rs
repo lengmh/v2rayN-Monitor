@@ -233,9 +233,12 @@ impl Plan {
         let mut stmt = tx.prepare(
             "SELECT d.day,c.payload,c.sha256 FROM history_summary_days d
              JOIN history_summary_cache c ON c.day=d.day AND c.revision=d.revision
-             WHERE d.day>=?1 AND d.day<?2 AND d.revision>0 AND c.rule=?3 ORDER BY d.day DESC",
+             WHERE d.day>=?1 AND d.day<?2 AND d.revision>0 AND c.rule=?3
+             AND EXISTS(SELECT 1 FROM scope_minutes m
+                        WHERE m.start_ticks>=d.day AND m.start_ticks<d.day+?4)
+             ORDER BY d.day DESC",
         )?;
-        let mut rows = stmt.query(params![start, end.min(today), RULE])?;
+        let mut rows = stmt.query(params![start, end.min(today), RULE, DAY])?;
         let mut pieces = vec![];
         let mut windows = vec![];
         let mut until = end;

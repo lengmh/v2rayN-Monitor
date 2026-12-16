@@ -236,7 +236,7 @@ public sealed partial class ScopeLedger : IDisposable
                 UPDATE scope_gaps SET end_ticks=MAX(end_ticks,$at),is_open=0
                 WHERE scope_id IS NULL AND origin='collector' AND is_open=1;
                 """, ("$at", at));
-            transaction.Commit();
+            gate.Commit(transaction);
             return new("committed", statuses);
         }
     }
@@ -269,7 +269,7 @@ public sealed partial class ScopeLedger : IDisposable
                 UPDATE scope_cursors SET interrupted=1,continuity_valid=CASE WHEN $invalid=1 THEN 0 ELSE continuity_valid END;
                 UPDATE scope_batches SET at_ticks=$at,fingerprint=NULL WHERE at_ticks<$at;
                 """, ("$at", at.UtcTicks), ("$invalid", invalidateContinuity ? 1 : 0));
-            transaction.Commit();
+            gate.Commit(transaction);
         }
     }
 
@@ -657,10 +657,13 @@ public sealed partial class ScopeLedger : IDisposable
         List<TrafficDisplayStore.Part>? parts, Dictionary<string, BigInteger> rates)
     {
         foreach (var part in TrafficDisplayStore.SplitValues(parts, row.Upload, row.Download, scope.MergeKey, rates))
-            yield return part.Display.OriginalName is null && scope.Historical is not null
-                ? part with { Display = part.Display with { OriginalName = scope.Historical.OriginalName, GroupLabel = scope.Historical.GroupLabel } }
-                : part;
+            yield return WithHistoricalName(part, scope);
     }
+
+    private static TrafficDisplayStore.ValueSlice WithHistoricalName(TrafficDisplayStore.ValueSlice part, ScopeProjection scope) =>
+        part.Display.OriginalName is null && scope.Historical is not null
+            ? part with { Display = part.Display with { OriginalName = scope.Historical.OriginalName, GroupLabel = scope.Historical.GroupLabel } }
+            : part;
 
     private const string RecordsSql = """
         WITH coverage_gaps AS MATERIALIZED (

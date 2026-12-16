@@ -564,6 +564,14 @@ static void CheckSummaries(string directory, string binary)
         cmd.ExecuteNonQuery();
     }
     Check(month, 2);
+    // A leftover revision and a matching digest must never resurrect a cleared date.
+    var cleared = first.AddDays(23).UtcTicks;
+    Change($"""
+        DELETE FROM scope_minutes WHERE start_ticks={cleared};
+        UPDATE history_summary_cache SET revision=(SELECT revision FROM history_summary_days WHERE day={cleared})
+            WHERE day={cleared};
+        """);
+    Check(month, 1);
     Change("DROP TRIGGER history_summary_scope_minutes_update; UPDATE scope_minutes SET upload=upload+1;");
     Check(month, 0);
     Finish(reader);

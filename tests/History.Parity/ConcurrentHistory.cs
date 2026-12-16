@@ -33,7 +33,9 @@ internal static class ConcurrentHistory
             ScopeLedgerMigration.InitializeHistorySummaries(source, source + ".bak");
             if (compact) ScopeLedgerMigration.CreateStorageCopy(source, db, true);
             var query = new ScopeQuery("local_proxy", today.AddDays(-days - 1), today.AddDays(1), "UTC");
+            var startup = Stopwatch.StartNew();
             await using var server = await MonitorServer.StartAsync(dir, web, useProbeLedger: true, rustHistory: reader);
+            startup.Stop();
             server.UpdateSettings(server.Settings with { TimeZoneId = "UTC" });
             using var http = await RuntimeChecks.Login(server);
             var ledger = server.Scopes!;
@@ -143,19 +145,21 @@ internal static class ConcurrentHistory
             var memory = process is null ? "" :
                 $", reader RSS end/peak {process.WorkingSet64 / (double)mib:F1}/{process.PeakWorkingSet64 / (double)mib:F1} MiB";
             var latencies = writes.Select(w => w.Ms).ToList();
+            var beforeCleanup = writes.Where(w => w.Start < cleanupStart).Select(w => w.Ms).ToList();
             var duringCleanup = writes.Where(w => w.Start >= cleanupStart && w.Start < cleanupEnd)
                 .Select(w => w.Ms).ToList();
             if (extended && duringCleanup.Count == 0) throw new Exception("No writes observed in cleanup window");
-            var tail = duringCleanup.Count == 0 ? "n/a" : $"{Quantile(duringCleanup, 95):F2}/{duringCleanup.Max():F2}";
             var afterCleanup = writes.Where(w => w.Start >= cleanupEnd).Select(w => w.Ms).ToList();
-            var afterMax = afterCleanup.Count == 0 ? "n/a" : afterCleanup.Max().ToString("F2");
-            Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, first HTTP {cold.Elapsed.TotalMilliseconds:F1} ms, " +
+            static string Tail(List<double> values) => values.Count == 0 ? "n/a" : $"{Quantile(values, 95):F2}/{values.Max():F2}";
+            Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, " +
+                $"server start {startup.Elapsed.TotalMilliseconds:F1} ms, first HTTP {cold.Elapsed.TotalMilliseconds:F1} ms, " +
                 $"pre-clean query p50/p95 {Quantile(reads, 50):F1}/{Quantile(reads, 95):F1} ms, " +
                 $"{writes.Count} writes p50/p95/max {Quantile(latencies, 50):F2}/{Quantile(latencies, 95):F2}/{latencies.Max():F2} ms, " +
                 $"commits during {overlap}/{totalReads - 2} HTTP reads, {cleanupReads} reads across cleanup, " +
-                $"{duringCleanup.Count} cleanup window writes p95/max {tail} ms, " +
+                $"{beforeCleanup.Count} pre-clean writes p95/max {Tail(beforeCleanup)} ms, " +
+                $"{duringCleanup.Count} cleanup window writes p95/max {Tail(duringCleanup)} ms, " +
                 $"window {Stopwatch.GetElapsedTime(cleanupStart, cleanupEnd).TotalMilliseconds:F1} ms, " +
-                $"{afterCleanup.Count} post-clean writes max {afterMax} ms{memory}");
+                $"{afterCleanup.Count} post-clean writes p95/max {Tail(afterCleanup)} ms{memory}");
 
             if (extended && process is not null)
             {

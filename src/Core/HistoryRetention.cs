@@ -55,6 +55,58 @@ public sealed class HistoryRetention
         }
     }
 
+    // The live service owns this loop until shutdown. Standalone and offline
+    // ledgers keep SQLite's normal automatic checkpoint policy.
+    public async Task RunCheckpointsAsync(CancellationToken stop)
+    {
+        if (gate.WalPath is not { } path || stop.IsCancellationRequested) return;
+        using var wake = new SemaphoreSlim(0, 1);
+        long threshold;
+        lock (gate.Maintenance)
+        lock (gate)
+        {
+            threshold = Scalar("PRAGMA wal_autocheckpoint")!.Value;
+            if (threshold == 0 || gate.CheckpointWake is not null) return;
+            Execute("PRAGMA wal_autocheckpoint=0");
+            gate.CheckpointWake = wake;
+        }
+        try
+        {
+            using var wal = LedgerGate.OpenConnection(path, writable: true);
+            using var probe = wal.CreateCommand();
+            // Initialize the main schema before probing WAL counters. NOOP
+            // reports frames without copying pages or waiting on a reader.
+            probe.CommandText = "PRAGMA journal_mode;";
+            probe.ExecuteNonQuery();
+            probe.CommandText = "PRAGMA main.wal_checkpoint(NOOP)";
+            while (true)
+            {
+                await wake.WaitAsync(stop).ConfigureAwait(false);
+                lock (gate.Maintenance)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    using (var status = probe.ExecuteReader())
+                    {
+                        if (!status.Read() || status.GetInt64(0) != 0 ||
+                            status.GetInt64(1) - status.GetInt64(2) < threshold) continue;
+                    }
+                    Checkpoint(wal, stop);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        catch (SqliteException) { /* Restore native checkpoints if the second connection fails. */ }
+        finally
+        {
+            lock (gate.Maintenance)
+            lock (gate)
+            {
+                gate.CheckpointWake = null;
+                Execute($"PRAGMA wal_autocheckpoint={threshold}");
+            }
+        }
+    }
+
     public HistoryCleanup Run(HistoryPolicy policy, DateTimeOffset now, TimeZoneInfo zone,
         CancellationToken cancellationToken = default, Action<DateOnly>? committed = null)
     {
@@ -146,14 +198,15 @@ public sealed class HistoryRetention
         // Only move pages on incremental ledgers. Bound the work per pass,
         // yielding the writer between batches. Old ledgers reuse the freelist.
         var reclaimed = false;
-        for (var batch = 0; batch < 16 && usage.Incremental && usage.FreeBytes > 0; batch++)
+        const int pagesPerBatch = 128;
+        for (var batch = 0; batch < 8192 / pagesPerBatch && usage.Incremental && usage.FreeBytes > 0; batch++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             lock (gate)
             {
                 gate.YieldToCollectors(cancellationToken);
                 var before = usage.FreeBytes;
-                Execute("PRAGMA incremental_vacuum(512)");
+                Execute($"PRAGMA incremental_vacuum({pagesPerBatch})");
                 usage = Usage(policy);
                 if (usage.FreeBytes >= before) break;
                 reclaimed = true;

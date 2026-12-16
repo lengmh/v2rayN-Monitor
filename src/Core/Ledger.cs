@@ -99,7 +99,7 @@ public sealed class Ledger : IDisposable
                 if (at == previous.At && sameIdentity && sample.Upload == previous.Upload && sample.Download == previous.Download)
                 {
                     UpsertNode(transaction, key, sample.InstanceId, sample.NodeId, sample.NodeName);
-                    transaction.Commit();
+                    gate.Commit(transaction);
                     return "duplicate";
                 }
                 return "stale";
@@ -161,7 +161,7 @@ public sealed class Ledger : IDisposable
                     Execute(transaction, "UPDATE gaps SET end_ticks=$at WHERE id=$id;", ("$at", at), ("$id", gap));
                 else InsertGap(transaction, start, at, key, "uncollected_outbounds");
             }
-            transaction.Commit();
+            gate.Commit(transaction);
             return status;
         }
     }
@@ -191,7 +191,7 @@ public sealed class Ledger : IDisposable
             // later returns to the exact same IndexId/config/process. Preserve the gap and
             // history, but atomically discard the old cumulative cursor before any restart.
             Execute(transaction, invalidateContinuity ? "DELETE FROM cursors;" : "UPDATE cursors SET interrupted=1;");
-            transaction.Commit();
+            gate.Commit(transaction);
         }
     }
 

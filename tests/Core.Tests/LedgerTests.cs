@@ -2880,6 +2880,56 @@ public sealed class LedgerTests : IDisposable
         System.Text.Json.JsonSerializer.Serialize(ledger.Query(query, observer: observer));
 
     [Fact]
+    public async Task HistoricalSummaryKeepsTiedScopesAndSplitSnapshotsInPageOrder()
+    {
+        using (var seed = ScopeLedger.CreateNew(Database, includeProbes: true, includeDisplayMetadata: true))
+        {
+            for (var second = 0; second < 4; second++)
+            {
+                var readings = Enumerable.Range(1, 51).Select(i =>
+                {
+                    var id = i.ToString(CultureInfo.InvariantCulture);
+                    var name = i == 1 && second >= 2 ? "A 2x" : "Z 1x";
+                    return new ScopeReading(Member(id) with { CapturedName = new(name, "Synthetic group") }, second, 0);
+                }).ToArray();
+                seed.Accept(new("instance", "process", "generation", SummaryEpoch.AddSeconds(second), readings, []));
+            }
+        }
+        Assert.Equal(52, SummaryScalar("SELECT count(*) FROM ui_display_records WHERE kind=0"));
+        ScopeLedgerMigration.InitializeHistorySummaries(Database, Path.Combine(directory, "summary-backup.db"));
+        using var ledger = OpenSummaryLedger();
+        var expected = RawSummaryResult(ledger, SummaryMonth);
+        Assert.Equal(expected, SummaryResult(ledger, SummaryMonth, m => Assert.Equal(1, m.RawSummaryDays)));
+        await SummaryWorker(ledger).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(expected, SummaryResult(ledger, SummaryMonth, m => Assert.Equal(1, m.HistoricalSummaryDays)));
+        var next = SummaryMonth with { Page = 1 };
+        Assert.Equal(RawSummaryResult(ledger, next), SummaryResult(ledger, next));
+    }
+
+    [Fact]
+    public async Task ReopeningMonthAfterRetentionDoesNotRebuildEmptyDates()
+    {
+        SeedSummaryHistory();
+        ScopeLedgerMigration.InitializeHistorySummaries(Database, Path.Combine(directory, "summary-backup.db"));
+        using var ledger = OpenSummaryLedger();
+        ledger.Query(SummaryMonth);
+        await SummaryWorker(ledger).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(3, SummaryScalar("SELECT count(*) FROM history_summary_cache"));
+        var cleaned = ledger.Retention.Run(new(true, 0, 1), SummaryEpoch.AddDays(2),
+            TimeZoneInfo.FindSystemTimeZoneById(SummaryMonth.TimeZoneId));
+        Assert.Equal(2, cleaned.Days);
+        var expected = RawSummaryResult(ledger, SummaryMonth);
+        Assert.Equal(expected, SummaryResult(ledger, SummaryMonth, m =>
+        {
+            Assert.Equal(1, m.HistoricalSummaryDays);
+            Assert.Equal(0, m.RawSummaryDays);
+        }));
+        await SummaryWorker(ledger).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(3, SummaryScalar("SELECT count(*) FROM history_summary_days"));
+        Assert.Equal(1, SummaryScalar("SELECT count(*) FROM history_summary_cache"));
+    }
+
+    [Fact]
     public void HistoricalSummaryOpeningNeverInitializesOrStartsBackgroundWork()
     {
         SeedSummaryHistory();

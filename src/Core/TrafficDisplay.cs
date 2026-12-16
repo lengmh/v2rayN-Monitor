@@ -41,7 +41,7 @@ internal sealed class TrafficDisplayStore(SqliteConnection db, bool compact)
         : "snapshot";
 
     internal sealed record Snapshot(string OriginalName, string? GroupLabel, string? MergeKey, string? Rate);
-    internal sealed record Part(Snapshot Snapshot, long Upload, long Download);
+    internal readonly record struct Part(Snapshot Snapshot, long Upload, long Download);
     internal sealed record Slice(string? Name, string Upload, string Download, TrafficDisplay Display);
     internal readonly record struct ValueSlice(long Upload, long Download, DisplayValues Display);
     internal readonly record struct DisplayValues(string? OriginalName, string? GroupLabel, string? MergeKey, string? Rate,
@@ -286,24 +286,29 @@ internal sealed class TrafficDisplayStore(SqliteConnection db, bool compact)
         foreach (var part in parts ?? [])
         {
             upload -= part.Upload; download -= part.Download;
-            var total = (BigInteger)part.Upload + part.Download;
-            BigInteger? units = null;
-            if (part.Snapshot.Rate is { } text)
-            {
-                if (!rates.TryGetValue(text, out var rate))
-                {
-                    if (!ProviderDecimal.TryParse(text, out var parsed))
-                        throw new InvalidOperationException("Invalid captured multiplier.");
-                    rates.Add(text, rate = parsed.ScaledUnits);
-                }
-                units = total * rate;
-            }
-            yield return new(part.Upload, part.Download,
-                new(part.Snapshot.OriginalName, part.Snapshot.GroupLabel, mergeKey, part.Snapshot.Rate,
-                    units is null ? 0 : total, units is null ? total : 0, units));
+            yield return Captured(part, mergeKey, rates);
         }
         if (upload != 0 || download != 0 || parts is not { Count: > 0 })
             yield return new(upload, download, new(null, null, mergeKey, null, 0, (BigInteger)upload + download, null));
+    }
+
+    internal static ValueSlice Captured(Part part, string? mergeKey, Dictionary<string, BigInteger> rates)
+    {
+        var total = (BigInteger)part.Upload + part.Download;
+        BigInteger? units = null;
+        if (part.Snapshot.Rate is { } text)
+        {
+            if (!rates.TryGetValue(text, out var rate))
+            {
+                if (!ProviderDecimal.TryParse(text, out var parsed))
+                    throw new InvalidOperationException("Invalid captured multiplier.");
+                rates.Add(text, rate = parsed.ScaledUnits);
+            }
+            units = total * rate;
+        }
+        return new(part.Upload, part.Download,
+            new(part.Snapshot.OriginalName, part.Snapshot.GroupLabel, mergeKey, part.Snapshot.Rate,
+                units is null ? 0 : total, units is null ? total : 0, units));
     }
 
     internal sealed class Summary

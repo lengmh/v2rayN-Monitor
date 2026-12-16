@@ -115,7 +115,8 @@ public sealed partial class MonitorServer : IAsyncDisposable
             if (server.Scopes is not null && rustHistory is not null)
                 server.RustHistory = new(rustHistory, Path.Combine(server.dataDir, "history.db"), server.Scopes.SupportsDisplayMetadata);
             await server.StartWebAsync(webRoot, ct).ConfigureAwait(false);
-            server.retentionWorker = Task.Run(server.RetentionLoopAsync);
+            server.retentionWorker = Task.WhenAll(server.Cleaner.RunCheckpointsAsync(server.Stopping),
+                Task.Run(server.RetentionLoopAsync));
             return server;
         }
         catch { await server.DisposeAsync().ConfigureAwait(false); throw; }

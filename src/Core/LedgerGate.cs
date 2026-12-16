@@ -10,6 +10,15 @@ internal sealed class LedgerGate
     internal string? WalPath { get; }
     internal object Readers { get; } = new();
     internal object Maintenance { get; } = new();
+    internal SemaphoreSlim? CheckpointWake { get; set; }
+
+    // Only the writer holding this monitor can signal. One outstanding wake is
+    // sufficient even when a slow checkpoint spans multiple commits.
+    internal void Commit(SqliteTransaction transaction)
+    {
+        transaction.Commit();
+        if (CheckpointWake is { CurrentCount: 0 } wake) wake.Release();
+    }
 
     internal LedgerGate(SqliteConnection writer)
     {
