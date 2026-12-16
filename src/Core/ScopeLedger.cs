@@ -98,8 +98,11 @@ public sealed partial class ScopeLedger : IDisposable
         return new ScopeLedger(path);
     }
 
-    public ScopeCommit Accept(ScopeBatch batch)
+    public ScopeCommit Accept(ScopeBatch batch) => Accept(batch, out _);
+
+    internal ScopeCommit Accept(ScopeBatch batch, out TimeSpan commitTime)
     {
+        commitTime = TimeSpan.Zero;
         ArgumentNullException.ThrowIfNull(batch);
         ArgumentException.ThrowIfNullOrWhiteSpace(batch.InstanceId);
         ArgumentException.ThrowIfNullOrWhiteSpace(batch.SessionId);
@@ -236,7 +239,9 @@ public sealed partial class ScopeLedger : IDisposable
                 UPDATE scope_gaps SET end_ticks=MAX(end_ticks,$at),is_open=0
                 WHERE scope_id IS NULL AND origin='collector' AND is_open=1;
                 """, ("$at", at));
+            var committing = Stopwatch.GetTimestamp();
             gate.Commit(transaction);
+            commitTime = Stopwatch.GetElapsedTime(committing);
             return new("committed", statuses);
         }
     }

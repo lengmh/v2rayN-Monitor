@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 
@@ -131,15 +132,23 @@ public static class ScopeCollector
         return new(snapshot.InstanceId, snapshot.ProcessIdentity, snapshot.Generation, at, readings, []);
     }
 
-    public static ScopeCommit Commit(ScopeLedger ledger, ScopeBatch completeDirectory)
+    public static ScopeCommit Commit(ScopeLedger ledger, ScopeBatch completeDirectory) =>
+        Commit(ledger, completeDirectory, out _, out _);
+
+    // Keep timing out of the stored batch and the serialized result. The
+    // directory lookup and Accept share the same reentrant writer gate.
+    public static ScopeCommit Commit(ScopeLedger ledger, ScopeBatch completeDirectory,
+        out TimeSpan gateWait, out TimeSpan commitTime)
     {
         var active = completeDirectory.Readings.Select(x => (x.Scope.Basis, x.Scope.IdentityKind, x.Scope.IdentityValue)).ToHashSet();
         // Look up retired scopes and accept this batch in one turn between cleanup days.
+        var waiting = Stopwatch.GetTimestamp();
         using var collection = ledger.BeginCollection();
+        gateWait = Stopwatch.GetElapsedTime(waiting);
         var retired = ledger.Bases
             .SelectMany(ledger.GetScopes).Where(x => x.InstanceId == completeDirectory.InstanceId &&
                 !active.Contains((x.Scope.Basis, x.Scope.IdentityKind, x.Scope.IdentityValue))).Select(x => x.Id).Order().ToArray();
-        return ledger.Accept(completeDirectory with { RetiredScopeIds = retired });
+        return ledger.Accept(completeDirectory with { RetiredScopeIds = retired }, out commitTime);
     }
 
     /// <summary>Display-only rate between two committed batches, never a source for accounting.</summary>

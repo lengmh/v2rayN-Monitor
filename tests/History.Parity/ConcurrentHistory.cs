@@ -10,6 +10,7 @@ internal static class ConcurrentHistory
 {
     private const string Retention = "/api/retention";
     private const int RowsPerDay = 3 * 1440;
+    private readonly record struct Write(long Start, double Ms, double WaitMs, double CommitMs);
 
     internal static async Task Run(string root, string binary, Action<string, DateTimeOffset, int, bool> seed, bool extended)
     {
@@ -56,7 +57,7 @@ internal static class ConcurrentHistory
                 JsonSerializer.Serialize(initial) != JsonSerializer.Serialize(baseline))
                 throw new Exception("Initial HTTP read diverged from the synthetic ledger");
             using var process = server.RustHistory?.WorkerId is int id ? Process.GetProcessById(id) : null;
-            var writes = new List<(long Start, double Ms)>();
+            var writes = new List<Write>();
             var reads = new List<double>();
             var submitted = 0;
             var previous = 0;
@@ -76,12 +77,12 @@ internal static class ConcurrentHistory
                     {
                         var batch = Batch(today, i);
                         var clock = Stopwatch.GetTimestamp();
-                        var commit = ScopeCollector.Commit(ledger, batch);
+                        var commit = ScopeCollector.Commit(ledger, batch, out var wait, out var committing);
                         var elapsed = Stopwatch.GetElapsedTime(clock).TotalMilliseconds;
                         if (commit.Status != "committed" || commit.Scopes.Count != 2 ||
                             commit.Scopes.Values.Any(status => status != (i == 0 ? "baseline" : "recorded")))
                             throw new Exception("Lost a sample while reading or removing old days");
-                        if (i > 0) writes.Add((clock, elapsed));
+                        if (i > 0) writes.Add(new(clock, elapsed, wait.TotalMilliseconds, committing.TotalMilliseconds));
                         Volatile.Write(ref submitted, i);
                         if (i == 1) ready.TrySetResult();
                         if (stop.Token.WaitHandle.WaitOne(5)) break;
@@ -145,21 +146,29 @@ internal static class ConcurrentHistory
             var memory = process is null ? "" :
                 $", reader RSS end/peak {process.WorkingSet64 / (double)mib:F1}/{process.PeakWorkingSet64 / (double)mib:F1} MiB";
             var latencies = writes.Select(w => w.Ms).ToList();
-            var beforeCleanup = writes.Where(w => w.Start < cleanupStart).Select(w => w.Ms).ToList();
-            var duringCleanup = writes.Where(w => w.Start >= cleanupStart && w.Start < cleanupEnd)
-                .Select(w => w.Ms).ToList();
+            var beforeCleanup = writes.Where(w => w.Start < cleanupStart).ToList();
+            var duringCleanup = writes.Where(w => w.Start >= cleanupStart && w.Start < cleanupEnd).ToList();
             if (extended && duringCleanup.Count == 0) throw new Exception("No writes observed in cleanup window");
-            var afterCleanup = writes.Where(w => w.Start >= cleanupEnd).Select(w => w.Ms).ToList();
-            static string Tail(List<double> values) => values.Count == 0 ? "n/a" : $"{Quantile(values, 95):F2}/{values.Max():F2}";
+            var afterCleanup = writes.Where(w => w.Start >= cleanupEnd).ToList();
+            static string Tail(List<Write> values)
+            {
+                if (values.Count == 0) return "n/a";
+                // Attribute the same slowest write, never sum unrelated maxima.
+                var peak = values.MaxBy(w => w.Ms);
+                var other = peak.Ms - peak.WaitMs - peak.CommitMs;
+                if (other < -0.001) throw new Exception("Overlapping write timings");
+                return $"{Quantile(values.Select(w => w.Ms).ToList(), 95):F2}/{peak.Ms:F2} ms " +
+                    $"(peak gate/commit/other {peak.WaitMs:F2}/{peak.CommitMs:F2}/{Math.Max(0, other):F2} ms)";
+            }
             Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, " +
                 $"server start {startup.Elapsed.TotalMilliseconds:F1} ms, first HTTP {cold.Elapsed.TotalMilliseconds:F1} ms, " +
                 $"pre-clean query p50/p95 {Quantile(reads, 50):F1}/{Quantile(reads, 95):F1} ms, " +
                 $"{writes.Count} writes p50/p95/max {Quantile(latencies, 50):F2}/{Quantile(latencies, 95):F2}/{latencies.Max():F2} ms, " +
                 $"commits during {overlap}/{totalReads - 2} HTTP reads, {cleanupReads} reads across cleanup, " +
-                $"{beforeCleanup.Count} pre-clean writes p95/max {Tail(beforeCleanup)} ms, " +
-                $"{duringCleanup.Count} cleanup window writes p95/max {Tail(duringCleanup)} ms, " +
+                $"{beforeCleanup.Count} pre-clean writes p95/max {Tail(beforeCleanup)}, " +
+                $"{duringCleanup.Count} cleanup window writes p95/max {Tail(duringCleanup)}, " +
                 $"window {Stopwatch.GetElapsedTime(cleanupStart, cleanupEnd).TotalMilliseconds:F1} ms, " +
-                $"{afterCleanup.Count} post-clean writes p95/max {Tail(afterCleanup)} ms{memory}");
+                $"{afterCleanup.Count} post-clean writes p95/max {Tail(afterCleanup)}{memory}");
 
             if (extended && process is not null)
             {
