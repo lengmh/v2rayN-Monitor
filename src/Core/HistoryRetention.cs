@@ -34,11 +34,11 @@ public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int
 public sealed class HistoryRetention
 {
     private readonly SqliteConnection db;
-    private readonly object gate;
+    private readonly LedgerGate gate;
     private readonly bool scopes, summaries;
     private readonly TrafficDisplayStore? display;
 
-    internal HistoryRetention(SqliteConnection db, object gate, bool scopes, TrafficDisplayStore? display, bool summaries)
+    internal HistoryRetention(SqliteConnection db, LedgerGate gate, bool scopes, TrafficDisplayStore? display, bool summaries)
         => (this.db, this.gate, this.scopes, this.display, this.summaries) = (db, gate, scopes, display, summaries);
 
     public HistoryPreview Preview(HistoryPolicy policy, DateTimeOffset now, TimeZoneInfo zone)
@@ -74,6 +74,7 @@ public sealed class HistoryRetention
             cancellationToken.ThrowIfCancellationRequested();
             lock (gate)
             {
+                gate.YieldToCollectors(cancellationToken);
                 usage = Usage(policy);
                 if (!usage.OverLimit && plan.KeepFrom is null) break;
                 if (Oldest(zone) is not { } day || day >= plan.Today ||
@@ -120,6 +121,7 @@ public sealed class HistoryRetention
             cancellationToken.ThrowIfCancellationRequested();
             lock (gate)
             {
+                gate.YieldToCollectors(cancellationToken);
                 var before = usage.FreeBytes;
                 Execute("PRAGMA incremental_vacuum(512)");
                 usage = Usage(policy);
@@ -131,6 +133,7 @@ public sealed class HistoryRetention
         {
             lock (gate)
             {
+                gate.YieldToCollectors(cancellationToken);
                 // TRUNCATE returns busy immediately while readers pin an older snapshot.
                 // Keep their WAL and restore the collector's normal busy handling.
                 var timeout = Scalar("PRAGMA busy_timeout")!.Value;

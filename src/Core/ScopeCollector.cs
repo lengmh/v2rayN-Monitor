@@ -134,6 +134,8 @@ public static class ScopeCollector
     public static ScopeCommit Commit(ScopeLedger ledger, ScopeBatch completeDirectory)
     {
         var active = completeDirectory.Readings.Select(x => (x.Scope.Basis, x.Scope.IdentityKind, x.Scope.IdentityValue)).ToHashSet();
+        // Look up retired scopes and accept this batch in one turn between cleanup days.
+        using var collection = ledger.BeginCollection();
         var retired = ledger.Bases
             .SelectMany(ledger.GetScopes).Where(x => x.InstanceId == completeDirectory.InstanceId &&
                 !active.Contains((x.Scope.Basis, x.Scope.IdentityKind, x.Scope.IdentityValue))).Select(x => x.Id).Order().ToArray();

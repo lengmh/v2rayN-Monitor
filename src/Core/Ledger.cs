@@ -9,7 +9,7 @@ public sealed class Ledger : IDisposable
 {
     private const long Minute = TimeSpan.TicksPerMinute;
     private const long ShortInterval = 10 * TimeSpan.TicksPerSecond;
-    private readonly object gate = new();
+    private readonly LedgerGate gate;
     private readonly SqliteConnection connection;
     public HistoryRetention Retention => new(connection, gate, scopes: false, display, summaries: false);
     private readonly TrafficDisplayStore? display;
@@ -31,6 +31,7 @@ public sealed class Ledger : IDisposable
             connection.Open();
             if (Scalar(null, "PRAGMA page_count;") == 0) Execute(null, "PRAGMA auto_vacuum=INCREMENTAL;");
             Execute(null, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+            gate = new(connection);
             var version = Scalar(null, "PRAGMA user_version;");
             if (version > 1) throw new InvalidOperationException("This ledger was created by a newer application version.");
             using var transaction = connection.BeginTransaction();
@@ -84,7 +85,7 @@ public sealed class Ledger : IDisposable
         ArgumentNullException.ThrowIfNull(sample.NodeName);
         if (sample.Upload < 0 || sample.Download < 0)
             throw new ArgumentOutOfRangeException(nameof(sample), "Cumulative counters must be nonnegative integer bytes.");
-        lock (gate)
+        using (gate.Collect())
         {
             ThrowIfDisposed();
             using var transaction = connection.BeginTransaction();
@@ -169,7 +170,7 @@ public sealed class Ledger : IDisposable
     public void RecordGap(DateTimeOffset at, string reason, bool invalidateContinuity = false)
     {
         ArgumentNullException.ThrowIfNull(reason);
-        lock (gate)
+        using (gate.Collect())
         {
             ThrowIfDisposed();
             using var transaction = connection.BeginTransaction();
@@ -198,7 +199,7 @@ public sealed class Ledger : IDisposable
     /// Known totals include recovered intervals fully contained by the query.
     /// Partially overlapping recovery is disclosed separately and never apportioned.
     /// </summary>
-    public HistoryResult Query(QuerySpec query, CancellationToken cancellationToken = default)
+    public HistoryResult Query(QuerySpec query, CancellationToken cancellationToken = default, bool independentReader = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(query);
@@ -212,13 +213,15 @@ public sealed class Ledger : IDisposable
         {
             ("$start", query.Start.UtcTicks), ("$end", query.End.UtcTicks), ("$node", query.NodeKey), ("$name", null)
         };
-        while (!Monitor.TryEnter(gate, 25)) cancellationToken.ThrowIfCancellationRequested();
+        var (readGate, path) = gate.Read(independentReader);
+        while (!Monitor.TryEnter(readGate, 25)) cancellationToken.ThrowIfCancellationRequested();
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
             ThrowIfDisposed();
             // A read transaction keeps the multiple summary/page queries at one snapshot.
-            using var transaction = connection.BeginTransaction();
+            using var readerDb = path is null ? null : LedgerGate.OpenConnection(path, writable: false);
+            using var transaction = (readerDb ?? connection).BeginTransaction(deferred: readerDb is not null);
             var totals = new Bytes();
             var unallocated = new Bytes();
             var recovered = new Bytes();
@@ -341,7 +344,7 @@ public sealed class Ledger : IDisposable
                     { Display = x.Value.Display.Result() }).ToArray()
             };
         }
-        finally { Monitor.Exit(gate); }
+        finally { Monitor.Exit(readGate); }
     }
 
     /// <summary>Materializes a bounded export from one SQLite snapshot, without page-by-page reads.</summary>
@@ -447,6 +450,7 @@ public sealed class Ledger : IDisposable
 
     public void Dispose()
     {
+        lock (gate.Readers)
         lock (gate)
         {
             if (disposed) return;
@@ -516,7 +520,7 @@ public sealed class Ledger : IDisposable
 
     private SqliteCommand Command(SqliteTransaction? transaction, string sql, params (string Name, object? Value)[] parameters)
     {
-        var command = connection.CreateCommand();
+        var command = (transaction?.Connection ?? connection).CreateCommand();
         command.Transaction = transaction;
         command.CommandText = sql;
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);

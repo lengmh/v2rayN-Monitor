@@ -370,7 +370,7 @@ internal sealed class TrafficDisplayStore(SqliteConnection db, bool compact)
 
     private SqliteCommand Command(SqliteTransaction? transaction, string sql, params (string Name, object? Value)[] parameters)
     {
-        var command = db.CreateCommand(); command.Transaction = transaction; command.CommandText = sql;
+        var command = (transaction?.Connection ?? db).CreateCommand(); command.Transaction = transaction; command.CommandText = sql;
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
         return command;
     }

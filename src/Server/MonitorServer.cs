@@ -331,16 +331,16 @@ public sealed partial class MonitorServer : IAsyncDisposable
         var ledger = Scopes!;
         if (RustHistory is null || ledger.UsesSummaryBuilder(query) ||
             (query.Basis != "local_proxy" && !ledger.Bases.Contains(query.Basis, StringComparer.Ordinal)))
-            return ledger.Query(query, cancellationToken);
+            return ledger.Query(query, cancellationToken, independentReader: true);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Stopping);
         var result = await RustHistory.TryReadAsync(query, linked.Token);
         linked.Token.ThrowIfCancellationRequested();
-        return result ?? ledger.Query(query, linked.Token);
+        return result ?? ledger.Query(query, linked.Token, independentReader: true);
     }
     internal async Task<HistoryResult> QueryHistoryAsync(QuerySpec query, string basis, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (Scopes is null) return Ledger.Query(query, cancellationToken);
+        if (Scopes is null) return Ledger.Query(query, cancellationToken, independentReader: true);
         var result = await QueryScopesAsync(ToScopeQuery(query, basis, cancellationToken), cancellationToken);
         string Add(string a, string b) => (BigInteger.Parse(a, CultureInfo.InvariantCulture) + BigInteger.Parse(b, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture);
         cancellationToken.ThrowIfCancellationRequested();

@@ -280,20 +280,6 @@ public sealed partial class ScopeLedger
             }
             return sql;
         }
-        private SqliteConnection Open(bool writable)
-        {
-            var db = new SqliteConnection(new SqliteConnectionStringBuilder
-            { DataSource = path, Mode = writable ? SqliteOpenMode.ReadWrite : SqliteOpenMode.ReadOnly,
-                Pooling = false, Cache = SqliteCacheMode.Private, DefaultTimeout = 1 }.ToString());
-            try
-            {
-                db.Open();
-                using var command = db.CreateCommand();
-                command.CommandText = writable ? "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;" : "PRAGMA busy_timeout=1000;";
-                command.ExecuteNonQuery(); return db;
-            }
-            catch { db.Dispose(); throw; }
-        }
         private static SqliteCommand Cmd(SqliteConnection db, SqliteTransaction? tx, string sql, params (string, object?)[] args)
         {
             var cmd = db.CreateCommand(); cmd.Transaction = tx; cmd.CommandText = sql;
@@ -524,7 +510,7 @@ public sealed partial class ScopeLedger
             var snapshot = TimeSpan.Zero;
             try
             {
-                using var db = Open(false); using var tx = db.BeginTransaction(deferred: true);
+                using var db = LedgerGate.OpenConnection(path, false); using var tx = db.BeginTransaction(deferred: true);
                 var entries = Entries(db, tx, query.Start.UtcTicks, query.End.UtcTicks, cancellationToken);
                 var recovery = Read(db, tx, query, 1, ref traffic, ref displayRows, cancellationToken);
                 snapshot = clock.Elapsed;
@@ -639,7 +625,7 @@ public sealed partial class ScopeLedger
                         if (pending is null) { running = false; return; }
                         request = pending; pending = null;
                     }
-                    using var db = Open(true);
+                    using var db = LedgerGate.OpenConnection(path, true);
                     foreach (var (day, (revision, payload, hash)) in request.Days)
                     {
                         cancellationToken.ThrowIfCancellationRequested();

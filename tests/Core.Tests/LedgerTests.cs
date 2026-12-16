@@ -996,6 +996,75 @@ public sealed class LedgerTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task WalHistoryCanCopyDisplayAndTrafficWhileCollectorOwnsTheGate(bool scopes)
+    {
+        using IDisposable ledger = scopes ? ScopeLedger.CreateNew(Database, true, true) : new Ledger(Database, true);
+        if (ledger is ScopeLedger multi)
+        {
+            var member = Member() with { CapturedName = new("Synthetic member") };
+            multi.Accept(Batch(0, new ScopeReading(member, 0, 0)));
+            multi.Accept(Batch(1, new ScopeReading(member, 7, 11)));
+        }
+        else
+        {
+            ((Ledger)ledger).Accept(Sample(0, 0));
+            ((Ledger)ledger).Accept(Sample(1, 7, 11));
+        }
+        string Read(bool independent) => ledger is ScopeLedger scope
+            ? System.Text.Json.JsonSerializer.Serialize(scope.Query(ScopeAll(), independentReader: independent))
+            : System.Text.Json.JsonSerializer.Serialize(((Ledger)ledger).Query(All(), independentReader: independent));
+        var expected = Read(false);
+        var gate = ledger.GetType().GetField("gate",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var holder = Task.Factory.StartNew(() =>
+        {
+            lock (gate) { entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); }
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            var actual = await Task.Run(() => Read(true)).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(expected, actual);
+        }
+        finally { release.Set(); await holder; }
+    }
+
+    [Fact]
+    public async Task CleanupHandsOffToAQueuedCompleteBatchBeforeTheNextDay()
+    {
+        using var ledger = ScopeLedger.CreateNew(Database, true, true);
+        foreach (var second in new[] { 0, 1, 86400, 86401 })
+            ledger.Accept(Batch(second, Reading("a", second)));
+        const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var gate = typeof(ScopeLedger).GetField("gate", fields)!.GetValue(ledger)!;
+        var waiting = gate.GetType().GetField("waiting", fields)!;
+        Task<ScopeCommit>? writer = null;
+        var days = 0;
+        // Deliberately let the cleaner re-enter first. Only an explicit handoff
+        // can let the queued batch through before this outer monitor is released.
+        lock (gate)
+        {
+            ledger.Retention.Run(new(true, 0, 1), Epoch.AddDays(2), TimeZoneInfo.Utc, committed: _ =>
+            {
+                if (++days == 1)
+                {
+                    writer = Task.Factory.StartNew(() => ScopeCollector.Commit(ledger,
+                        Batch(172800, Reading("a", 172800), Reading("b", 0))),
+                        CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                    Assert.True(SpinWait.SpinUntil(() => (int)waiting.GetValue(gate)! > 0, TimeSpan.FromSeconds(5)));
+                }
+                else Assert.Equal(2, ledger.GetScopes("actual_member").Count);
+            });
+        }
+        Assert.Equal(2, days);
+        Assert.Equal("committed", (await writer!).Status);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void HistoryCancellationBeforeAndWhileWaitingLeavesTheLedgerUsable(bool scopes)
     {
         using IDisposable ledger = scopes ? ScopeLedger.CreateNew(Database) : new Ledger(Database);
@@ -2806,7 +2875,7 @@ public sealed class LedgerTests : IDisposable
     private static string RawSummaryResult(ScopeLedger ledger, ScopeQuery query) =>
         System.Text.Json.JsonSerializer.Serialize((ScopeHistory)typeof(ScopeLedger).GetMethod("QueryRaw",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
-            .Invoke(ledger, [query, CancellationToken.None, null])!);
+            .Invoke(ledger, [query, CancellationToken.None, null, false])!);
     private static string SummaryResult(ScopeLedger ledger, ScopeQuery query, Action<ScopeQueryMetrics>? observer = null) =>
         System.Text.Json.JsonSerializer.Serialize(ledger.Query(query, observer: observer));
 

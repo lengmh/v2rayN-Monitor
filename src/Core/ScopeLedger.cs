@@ -12,7 +12,8 @@ public sealed partial class ScopeLedger : IDisposable
 {
     private const long Minute = TimeSpan.TicksPerMinute;
     internal const long ShortInterval = 10 * TimeSpan.TicksPerSecond;
-    private readonly object gate = new();
+    private readonly LedgerGate gate;
+    internal LedgerGate.Collection BeginCollection() => gate.Collect();
     private readonly SqliteConnection connection;
     public HistoryRetention Retention => new(connection, gate, scopes: true, display, SupportsHistorySummaries);
     private readonly TrafficDisplayStore? display;
@@ -51,6 +52,7 @@ public sealed partial class ScopeLedger : IDisposable
             ValidateSchema(connection, null, version);
             display = TrafficDisplayStore.Open(connection);
             Execute(null, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
+            gate = new(connection);
             SupportsHistorySummaries = HistoricalSummaries.IsInitialized(connection, null);
             if (SupportsHistorySummaries && (!SupportsProbes || display is null))
                 throw new InvalidOperationException("Historical summaries require an explicitly initialized v3 display ledger.");
@@ -123,7 +125,7 @@ public sealed partial class ScopeLedger : IDisposable
         {
             batch.InstanceId, batch.SessionId, batch.Generation, At = at, Readings = readings, Retired = retired
         }));
-        lock (gate)
+        using (gate.Collect())
         {
             ThrowIfDisposed();
             using var transaction = connection.BeginTransaction();
@@ -243,7 +245,7 @@ public sealed partial class ScopeLedger : IDisposable
     public void RecordGap(DateTimeOffset at, string reason, bool invalidateContinuity)
     {
         if (!Category(reason)) throw new ArgumentException("Use a safe diagnostic category.", nameof(reason));
-        lock (gate)
+        using (gate.Collect())
         {
             ThrowIfDisposed();
             using var transaction = connection.BeginTransaction();
@@ -328,20 +330,20 @@ public sealed partial class ScopeLedger : IDisposable
     }
 
     public ScopeHistory Query(ScopeQuery query, CancellationToken cancellationToken = default,
-        Action<ScopeQueryMetrics>? observer = null)
+        Action<ScopeQueryMetrics>? observer = null, bool independentReader = false)
     {
         if (historySummaries is null || query is null || cancellationToken.IsCancellationRequested)
-            return QueryRaw(query!, cancellationToken, observer);
+            return QueryRaw(query!, cancellationToken, observer, independentReader);
         ThrowIfDisposed();
         var result = historySummaries.TryQuery(query, cancellationToken, observer, out var request)
-            ?? QueryRaw(query, cancellationToken, observer);
+            ?? QueryRaw(query, cancellationToken, observer, independentReader);
         cancellationToken.ThrowIfCancellationRequested();
         historySummaries.Request(request);
         return result;
     }
 
-    private ScopeHistory QueryRaw(ScopeQuery query, CancellationToken cancellationToken = default,
-        Action<ScopeQueryMetrics>? observer = null)
+    private ScopeHistory QueryRaw(ScopeQuery query, CancellationToken cancellationToken,
+        Action<ScopeQueryMetrics>? observer, bool independentReader)
     {
         if (cancellationToken.IsCancellationRequested)
             observer?.Invoke(new(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, 0, 0));
@@ -364,10 +366,11 @@ public sealed partial class ScopeLedger : IDisposable
         var held = TimeSpan.Zero; var aggregation = TimeSpan.Zero;
         long rowsRead = 0, metadataRowsRead = 0;
         var entered = false; var aggregationStarted = false;
+        var (readGate, path) = gate.Read(independentReader);
         var phaseStart = TimeSpan.Zero;
         try
         {
-            while (!(entered = Monitor.TryEnter(gate, 25))) cancellationToken.ThrowIfCancellationRequested();
+            while (!(entered = Monitor.TryEnter(readGate, 25))) cancellationToken.ThrowIfCancellationRequested();
             wait = clock.Elapsed; phaseStart = wait.Value;
             var storedRows = new List<StoredTraffic>();
             var directory = new Dictionary<long, StoredScope>();
@@ -383,8 +386,9 @@ public sealed partial class ScopeLedger : IDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 ThrowIfDisposed();
-                // Copy every component from one transaction before releasing the single-writer gate.
-                using var transaction = connection.BeginTransaction();
+                // All rows, display metadata and gaps must see one side of a cleanup commit.
+                using var readerDb = path is null ? null : LedgerGate.OpenConnection(path, writable: false);
+                using var transaction = (readerDb ?? connection).BeginTransaction(deferred: readerDb is not null);
                 var recordParameters = parameters;
                 var selectedIds = ids;
                 if (query.ScopeName is not null)
@@ -516,7 +520,7 @@ public sealed partial class ScopeLedger : IDisposable
             finally
             {
                 held = clock.Elapsed - phaseStart;
-                Monitor.Exit(gate);
+                Monitor.Exit(readGate);
                 entered = false;
             }
             phaseStart = clock.Elapsed; aggregationStarted = true;
@@ -606,7 +610,7 @@ public sealed partial class ScopeLedger : IDisposable
         }
         finally
         {
-            if (entered) Monitor.Exit(gate);
+            if (entered) Monitor.Exit(readGate);
             if (aggregationStarted) aggregation = clock.Elapsed - phaseStart;
             observer?.Invoke(new(wait ?? clock.Elapsed, held, aggregation, clock.Elapsed, rowsRead, metadataRowsRead));
         }
@@ -901,7 +905,7 @@ public sealed partial class ScopeLedger : IDisposable
     }
     private SqliteCommand Command(SqliteTransaction? transaction, string sql, params (string Name, object? Value)[] parameters)
     {
-        var command = connection.CreateCommand();
+        var command = (transaction?.Connection ?? connection).CreateCommand();
         command.Transaction = transaction; command.CommandText = sql;
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
         return command;
@@ -919,6 +923,7 @@ public sealed partial class ScopeLedger : IDisposable
     {
         // The worker owns separate connections; join it before closing the collector connection.
         historySummaries?.Dispose();
+        lock (gate.Readers)
         lock (gate) { if (disposed) return; connection.Dispose(); disposed = true; }
     }
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(disposed, this);
