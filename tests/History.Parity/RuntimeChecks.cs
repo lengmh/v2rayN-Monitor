@@ -24,7 +24,7 @@ internal static class RuntimeChecks
         if (!condition) throw new InvalidOperationException(message);
     }
 
-    private static async Task<HttpClient> Login(MonitorServer server)
+    internal static async Task<HttpClient> Login(MonitorServer server)
     {
         var client = new HttpClient(new HttpClientHandler { UseProxy = false }) { BaseAddress = new(server.Address) };
         using var denied = await client.GetAsync(History);

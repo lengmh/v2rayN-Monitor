@@ -9,7 +9,7 @@ use aggregate::{Aggregate, Bytes, Record};
 use anyhow::{Context, Result, ensure};
 use calendar::iso;
 use chrono::{DateTime, Utc};
-use display::Snapshot;
+use display::{Snapshot, SnapshotCache};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -318,7 +318,7 @@ fn project<'a>(
         Scan::Full => statement.query(params![agg.start, agg.end, ids, lo, hi])?,
     };
     let mut pending: Option<Pending> = None;
-    let mut snapshots = HashMap::<String, Snapshot>::new();
+    let mut snapshots = SnapshotCache::default();
     while let Some(row) = rows.next()? {
         let key = (
             row.get::<_, i64>(0)?,
@@ -353,19 +353,13 @@ fn project<'a>(
             });
         }
         if let Some(text) = row.get_ref(9)?.as_str_or_null()? {
-            let snapshot = if let Some(value) = snapshots.get(text) {
-                value
-            } else {
-                let parsed = Snapshot::parse(text)?;
-                snapshots.entry(text.to_owned()).or_insert(parsed)
-            };
             let part = Bytes {
                 up: row.get::<_, i64>(10)?.try_into()?,
                 down: row.get::<_, i64>(11)?.try_into()?,
             };
             let current = pending.as_mut().context("missing source row")?;
             current.remaining.subtract(part)?;
-            agg.add(&current.record, part, snapshot)?;
+            snapshots.with_snapshot(text, |snapshot| agg.add(&current.record, part, snapshot))?;
             current.record.part += 1;
         }
     }

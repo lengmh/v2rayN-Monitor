@@ -20,6 +20,7 @@ if ($IsWindows) { $reader += '.exe' }
 dotnet run --project tests/History.Parity -c Release -- $reader
 dotnet run --project tests/History.Parity -c Release -- $reader --bench
 dotnet run --project tests/History.Parity -c Release -- $reader --soak
+dotnet run --project tests/History.Parity -c Release -- $reader --load
 ```
 
 常规对账只接受可执行文件和可选的基准参数。P3 的独立耗时测量见下文。它在独立临时目录中用 ScopeLedger 创建 v2、v3 账本，各覆盖带和不带展示快照两种情况。运行结束后清理临时目录。不要传入用户数据库、真实配置或 CSV。
@@ -234,7 +235,7 @@ dotnet publish src/Host -c Release -r win-x64 --self-contained true "-p:RustHist
 
 `--server-v1` 使用私有标准输入和输出。每帧为四字节小端长度和 UTF-8 JSON，携带递增序号。请求最大 1 MiB，响应最大 16 MiB。宿主校验序号、类型、维度、页内条数、总量格式和展示开关。读取器缺失、摘要不符、异常退出、帧错误或读取超过 10 秒时，丢弃失败进程并用原查询执行 C# 读取。浏览器取消或服务停止时中断正在读取的子进程，取消的请求不重跑。进程不新增监听端口，不记录管道内容。
 
-[运行时对账](../../tests/History.Parity/RuntimeChecks.cs) 使用临时合成库，通过会话交换后对比 HTTP 正文，覆盖超过 JavaScript 安全整数的计数、重复小时、断档、探测、筛选、后续页、并发和新提交可见性。单独用测试程序模拟坏帧、退出和卡住。Windows CI 另行发布[托盘测试程序](../../tests/Tray.Smoke/Program.cs)，以空的临时 v3 目录启动 WinForms 消息循环，检查就绪信号、首次读取、退出和子进程终止。该测试不配置真实采集目录。
+[运行时对账](../../tests/History.Parity/RuntimeChecks.cs) 使用临时合成库，通过会话交换后对比 HTTP 正文，覆盖超过 JavaScript 安全整数的计数、重复小时、断档、探测、筛选、后续页、并发和新提交可见性。单独用测试程序模拟坏帧、退出和卡住。Windows CI 另行发布[托盘测试程序](../../tests/Tray.Smoke/Program.cs)，以带一条合成分钟记录的临时 v3 账本启动 WinForms 消息循环，检查就绪信号、首次读取和五次新会话对同一进程的复用。等待默认一分钟的空闲退出，再检查新会话按需启动、流量保持不变和退出托盘后的进程终止。该测试不配置真实采集目录。
 
 ### 浏览器交替测量
 
@@ -247,6 +248,45 @@ dotnet publish src/Host -c Release -r win-x64 --self-contained true "-p:RustHist
 | 翻到第二页 | 53 / 66 | 49 / 65 |
 
 两组的月报首次打开均走 C#，P50 分别为 736 和 720 ms，不计入 Rust 收益。单节点刷新下降较明显，首次选择和翻页的差别较小，首次选择的 P95 还增加了 1 ms。合成测量不足以支持默认切换。
+
+### P4 并发读写与清理
+
+[并发测试](../../tests/History.Parity/ConcurrentHistory.cs) 在独立临时目录启动实际服务。常规对账使用 8 天历史，`--load` 单独使用 30 天历史，另测中断正在执行的 Rust 读取和随后重启。每种场景用三个合成节点铺满历史分钟，再用两个新节点连续提交完整批次。每批合成时间推进 1 秒，提交返回后等 5 ms。写入计时包括 `ScopeCollector.Commit` 的目录读取和事务提交，不含等待和生成数据。
+
+通过已认证的 `/api/scope-history` 读取 UTC 日桶，走原始记录路径。在写入和读请求持续期间，通过 `/api/retention` 保存并确认策略，让服务自己的后台循环执行清理。每个响应必须同时满足以下条件。
+
+- 留存历史是原始日桶的连续后缀，已删除的日期不能重新出现。
+- 当天两个节点的上下行计数必须对应同一批完整提交。记录数和总量必须与该批次一致。
+- 清理边界与持久化进度一致。开始前和停写后逐字段对比 C# 结果，Rust 组在主动取消前须全程复用单进程，不能静默回退。
+
+#### 30 天合成结果
+
+Linux Release，129,600 条历史分钟记录和同数展示记录。各场景独立运行，首次请求后与写入并行查询 12 次，再触发清理并持续读取，完成后加测 6 次。查询时间为清理前 12 次本地 HTTP 读取及反序列化的中位数。写入统计覆盖全程，样本数随机器负载和查询耗时而变。最后一列取提交开始于策略保存至首次观察到后台完成之间的最大值。单位为 ms。
+
+| 查询路径 | 清理条件 | 查询 P50 | 写入批次 | 写入 P50 / P95 | 清理窗口最长写入 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 默认 C# | 保留 17 天 | 650.5 | 505 | 1.35 / 26.24 | 440.86 |
+| Rust 原布局 | 保留 17 天 | 290.1 | 706 | 1.30 / 1.75 | 151.22 |
+| Rust 紧凑布局 | 上限 12 MiB | 262.7 | 706 | 1.05 / 1.62 | 66.32 |
+| Rust 每条倍率不同 | 保留 17 天 | 369.5 | 867 | 1.23 / 2.15 | 51.70 |
+
+30 天历史截至前天，昨天留空，当天是连续写入区。按天清理删除最早 15 天。紧凑布局只设容量，删除最早 11 天后有效占用从 19,472,384 降至 12,570,624 字节。12 MiB 是按合成库规模折算的测试阈值，产品默认仍为 2048 MiB，清理默认关闭。不同清理条件下的耗时不宜直接比较。Rust 查询减少了对写入锁的竞争，清理按日提交仍有延迟尖峰。
+
+#### 限制展示快照缓存
+
+以 `d55e9c0` 的 Rust 二进制为对照。每条记录使用不同的合法倍率时，原先的查询字典会保留全部不同快照。同一压力场景下，读取器峰值工作集从 85.1 降至 11.1 MiB，查询 P50 从 490.0 降至 369.5 ms。普通重复快照的峰值从 10.5 变为 10.4 MiB。
+
+每次扫描最多缓存 2048 项，UTF-8 键合计最多 512 KiB。新增键将超限时清空缓存，单项过大则只解析本次。金额精度、明细和历史留存不受该限制。工作集只测 Rust 子进程，不含托盘、浏览器或系统页缓存。总内存仍受结果规模、分组数和 SQLite 操作影响。这是一次加速回放，不能推算真实机器上的长期内存增长。
+
+#### Windows 合成复测
+
+在已构建 web 和 Rust 的 Windows 工作区运行。测试程序只使用自己创建的临时目录，输出仅含相对耗时。托盘就绪时间从构造上下文开始，已预先生成合成账本。会话耗时包含本地认证和历史响应，不包含浏览器渲染。测试程序不随普通包分发。
+
+```powershell
+$reader = (Resolve-Path rust/history/target/release/monitor-history.exe).Path
+dotnet publish tests/Tray.Smoke -c Release -r win-x64 --self-contained true "-p:RustHistoryReader=$reader" -o artifacts/tray-smoke
+& ./artifacts/tray-smoke/Tray.Smoke.exe --background --rust-history
+```
 
 ## 下一步
 

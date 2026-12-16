@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use num_bigint::BigUint;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // Match ProviderDecimal's 96-bit coefficient and 28 decimal places, while
 // allowing the *sum* to grow beyond both that bound and u128.
@@ -82,6 +82,39 @@ impl Snapshot {
 
     pub fn estimate(&self, bytes: u128) -> Option<BigUint> {
         self.units.as_ref().map(|rate| rate * bytes)
+    }
+}
+
+// Reuse repeated evidence within one scan without holding every distinct
+// capture in the time range. The byte budget counts the original UTF-8 keys.
+#[derive(Default)]
+pub(crate) struct SnapshotCache {
+    values: HashMap<String, Snapshot>,
+    bytes: usize,
+}
+
+impl SnapshotCache {
+    const MAX_KEYS: usize = 2048;
+    const MAX_BYTES: usize = 512 * 1024;
+
+    pub fn with_snapshot(
+        &mut self,
+        text: &str,
+        consume: impl FnOnce(&Snapshot) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(value) = self.values.get(text) {
+            return consume(value);
+        }
+        let parsed = Snapshot::parse(text)?;
+        if text.len() > Self::MAX_BYTES {
+            return consume(&parsed);
+        }
+        if self.values.len() >= Self::MAX_KEYS || self.bytes + text.len() > Self::MAX_BYTES {
+            self.values.clear();
+            self.bytes = 0;
+        }
+        self.bytes += text.len();
+        consume(self.values.entry(text.to_owned()).or_insert(parsed))
     }
 }
 
@@ -167,6 +200,38 @@ impl Display {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_eviction_keeps_prices_exact_and_oversized_rows_uncached() -> Result<()> {
+        let mut cache = SnapshotCache::default();
+        for i in 0..=SnapshotCache::MAX_KEYS {
+            let row = json!({"Rate": i.to_string()}).to_string();
+            cache.with_snapshot(&row, |s| {
+                assert_eq!(decimal(&s.estimate(3).unwrap()), (3 * i).to_string());
+                Ok(())
+            })?;
+            assert!(cache.values.len() <= SnapshotCache::MAX_KEYS);
+        }
+        for i in [1, 2] {
+            let row = json!({"OriginalName": "x".repeat(SnapshotCache::MAX_BYTES / 2), "Rate": i.to_string()}).to_string();
+            cache.with_snapshot(&row, |_| Ok(()))?;
+            assert!(cache.bytes <= SnapshotCache::MAX_BYTES);
+        }
+        let before = cache.bytes;
+        let big = json!({"OriginalName": "x".repeat(SnapshotCache::MAX_BYTES), "Rate": "1.25"})
+            .to_string();
+        cache.with_snapshot(&big, |s| {
+            assert_eq!(decimal(&s.estimate(4).unwrap()), "5");
+            Ok(())
+        })?;
+        assert_eq!(cache.bytes, before);
+        assert!(
+            cache
+                .with_snapshot(r#"{"Rate":"invalid"}"#, |_| Ok(()))
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn decimal_round_trip_and_bounds() {

@@ -9,14 +9,19 @@ using V2rayNMonitor.Core;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args is [_, "--server-v1"]) { RuntimeChecks.BrokenReader(); return; }
-if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile"))
-    throw new ArgumentException("Expected --profile, --dashboard-profile, or path to monitor-history and optional --bench or --soak");
+if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load"))
+    throw new ArgumentException("Expected --profile, --dashboard-profile, or path to monitor-history and optional --bench, --soak or --load");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
 var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCulture);
 var checks = 0;
 try
 {
+    if (args is [_, "--load"])
+    {
+        await ConcurrentHistory.Run(root.FullName, binary, SeedWindow, extended: true);
+        return;
+    }
     if (args is ["--dashboard-profile"] or [_, "--dashboard-profile"])
     {
         await HistoryProfile.ServeAsync(root.FullName, SeedBenchmark, args.Length == 2 ? RuntimeChecks.Pin(binary) : null);
@@ -89,6 +94,7 @@ try
     }
     Console.WriteLine($"PASS: {checks} full ScopeHistory comparisons, v2/v3 with and without display snapshots.");
     await RuntimeChecks.Run(root.FullName, binary, Seed, start);
+    await ConcurrentHistory.Run(root.FullName, binary, SeedWindow, extended: false);
     CheckSummaries(root.FullName, binary);
     CheckDictionary(root.FullName, binary);
     CheckPages(root.FullName, binary);
@@ -243,7 +249,9 @@ static void Seed(ScopeLedger ledger, bool probes, DateTimeOffset start)
     }
 }
 
-static void SeedBenchmark(string path, DateTimeOffset end)
+static void SeedBenchmark(string path, DateTimeOffset end) => SeedWindow(path, end, 45, false);
+
+static void SeedWindow(string path, DateTimeOffset end, int days, bool uniqueRates)
 {
     using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString());
     db.Open();
@@ -255,15 +263,18 @@ static void SeedBenchmark(string path, DateTimeOffset end)
         SELECT 'synthetic/'||value,'synthetic',CAST(value AS TEXT),'Synthetic '||value FROM json_each('[1,2,3]');
         INSERT INTO measurement_scopes(instance_id,basis,identity_kind,identity_value,node_key,outbound_tag,name)
         SELECT instance_id,'actual_member','index_id',node_id,node_key,'fixture-'||node_id,name FROM nodes;
-        WITH RECURSIVE minutes(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM minutes WHERE i+1<45*1440)
+        WITH RECURSIVE minutes(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM minutes WHERE i+1<$minutes)
         INSERT INTO scope_minutes(start_ticks,scope_id,upload,download,approximate,synthetic)
         SELECT $at+i*600000000,scope_id,i%97,i*scope_id%12345,0,1 FROM minutes CROSS JOIN measurement_scopes;
         INSERT INTO ui_display_records(entity_key,kind,start_ticks,end_ticks,snapshot,upload,download)
         SELECT 'scope:'||scope_id,0,start_ticks,start_ticks+600000000,
-            json_object('OriginalName','Synthetic '||scope_id,'GroupLabel',NULL,'MergeKey',NULL,'Rate','1.25'),
+            json_object('OriginalName','Synthetic '||scope_id,'GroupLabel',NULL,'MergeKey',NULL,'Rate',
+                CASE WHEN $unique THEN printf('1.%06d',3*((start_ticks-$at)/600000000)+scope_id) ELSE '1.25' END),
             upload,download FROM scope_minutes;
         """;
-    command.Parameters.AddWithValue("$at", end.AddDays(-45).UtcTicks);
+    command.Parameters.AddWithValue("$at", end.AddDays(-days).UtcTicks);
+    command.Parameters.AddWithValue("$minutes", days * 1440);
+    command.Parameters.AddWithValue("$unique", uniqueRates);
     command.ExecuteNonQuery();
     tx.Commit();
 }
