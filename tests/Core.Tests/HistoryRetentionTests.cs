@@ -103,6 +103,32 @@ public sealed class HistoryRetentionTests : IDisposable
     }
 
     [Fact]
+    public void ConcurrentCollectionDefersCompactionButNotDeletion()
+    {
+        using var ledger = new Ledger(PathOf());
+        var start = Today.UtcDateTime.Date.AddDays(-3).Ticks;
+        Sql($"""
+            INSERT INTO nodes SELECT value,'synthetic',value,'Synthetic' FROM json_each('[1,2,3,4]');
+            WITH RECURSIVE m(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM m WHERE i+1<2880)
+            INSERT INTO minutes SELECT {start}+i*600000000,node_key,7,11,0,1 FROM m CROSS JOIN nodes;
+            """);
+        var policy = new HistoryPolicy(true, 0, 1);
+        var n = 0;
+        var busy = ledger.Retention.Run(policy, Today, TimeZoneInfo.Utc, committed: _ =>
+        {
+            ledger.Accept(new("live", "a", "Synthetic", "p", "g", Today.AddSeconds(n), n, 0));
+            n++;
+        });
+        Assert.Equal(2, busy.Days);
+        Assert.True(busy.After.FreeBytes > 0);
+        Assert.Equal(1L, Sql("SELECT count(*) FROM minutes"));
+        var quiet = ledger.Retention.Run(policy, Today, TimeZoneInfo.Utc);
+        Assert.Equal(0, quiet.Days);
+        Assert.True(quiet.After.FreeBytes < busy.After.FreeBytes);
+        Assert.Equal(1L, Sql("SELECT upload FROM minutes"));
+    }
+
+    [Fact]
     public void ReaderKeepsItsSnapshotWhileTheLiveLedgerIsPruned()
     {
         using var ledger = new Ledger(PathOf());

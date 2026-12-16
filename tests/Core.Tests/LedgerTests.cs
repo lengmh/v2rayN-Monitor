@@ -912,6 +912,25 @@ public sealed class LedgerTests : IDisposable
         new(basis, Epoch.AddYears(-2), Epoch.AddYears(3), "UTC", ScopeId: id, Page: page, PageSize: size);
 
     [Fact]
+    public void CollectorInfersRetirementsOnlyInTheCurrentInstanceAndReplaysExplicitBatches()
+    {
+        using var ledger = ScopeLedger.CreateNew(Database, includeProbes: true);
+        var initial = Batch(0, Reading("a", 0), Reading("b", 1), new(ProbeMember(), 2, 0));
+        ScopeCollector.Commit(ledger, initial);
+        ScopeCollector.Commit(ledger, initial with { InstanceId = "other" });
+        var next = Batch(1, new ScopeReading(Member("a") with { Name = "Synthetic renamed" }, 5, 0));
+        Assert.Equal("committed", ScopeCollector.Commit(ledger, next).Status);
+        Assert.Equal("duplicate", ScopeCollector.Commit(ledger, next).Status);
+        var omitted = ledger.Bases.SelectMany(ledger.GetScopes)
+            .Where(x => x.InstanceId == next.InstanceId && (x.Scope.Basis != "actual_member" || x.Scope.IdentityValue != "a"))
+            .Select(x => x.Id).ToArray();
+        Assert.Equal(2, omitted.Length);
+        Assert.Equal("duplicate", ledger.Accept(next with { RetiredScopeIds = omitted }).Status);
+        Assert.Throws<ArgumentException>(() => ledger.Accept(next with { At = Epoch.AddSeconds(2) }));
+        Assert.Equal(2L, SummaryScalar("SELECT count(*) FROM scope_gaps WHERE reason='scope_retired'"));
+    }
+
+    [Fact]
     public void ScopeRatesSumIndependentProxiesWithoutAddingAggregatesDirectOrProbeCounters()
     {
         using var ledger = ScopeLedger.CreateNew(Database, includeProbes: true);

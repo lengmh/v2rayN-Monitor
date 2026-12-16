@@ -145,6 +145,8 @@ public sealed class HistoryRetention
         var usage = plan.Usage;
         DateOnly? through = null;
         var days = 0;
+        long initialCommits;
+        lock (gate) initialCommits = gate.CollectionCommits;
         bool indexed = false;
         if (display?.Compact == true)
         {
@@ -195,8 +197,8 @@ public sealed class HistoryRetention
             Checkpoint(wal, cancellationToken);
         }
 
-        // Only move pages on incremental ledgers. Bound the work per pass,
-        // yielding the writer between batches. Old ledgers reuse the freelist.
+        // The quota already excludes free pages. Once collection overlaps
+        // deletion or compaction, leave reusable pages for a quieter pass.
         var reclaimed = false;
         const int pagesPerBatch = 128;
         for (var batch = 0; batch < 8192 / pagesPerBatch && usage.Incremental && usage.FreeBytes > 0; batch++)
@@ -205,6 +207,7 @@ public sealed class HistoryRetention
             lock (gate)
             {
                 gate.YieldToCollectors(cancellationToken);
+                if (gate.CollectionCommits != initialCommits) break;
                 var before = usage.FreeBytes;
                 Execute($"PRAGMA incremental_vacuum({pagesPerBatch})");
                 usage = Usage(policy);
@@ -213,7 +216,13 @@ public sealed class HistoryRetention
             }
             Checkpoint(wal, cancellationToken);
         }
-        if (days > 0 || reclaimed) Checkpoint(wal, cancellationToken, finish: true);
+        if (days > 0 || reclaimed)
+        {
+            bool quiet;
+            lock (gate) quiet = gate.CollectionCommits == initialCommits;
+            // Do not compete with a live collector for TRUNCATE's writer lock.
+            Checkpoint(wal, cancellationToken, finish: quiet);
+        }
         return new(plan.Usage, usage, days, through);
     }
 

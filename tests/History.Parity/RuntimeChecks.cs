@@ -56,13 +56,19 @@ internal static class RuntimeChecks
                 MonitorServer.StartAsync(dir, web, useScopeLedger: true, useProbeLedger: probes, rustHistory: settings);
             string[] routes = [
                 History, History + "&page=1&pageSize=2&nonZeroRecords=true",
+                "/api/history" + Range + "&timeZoneId=Pacific%20Standard%20Time",
+                "/api/history" + Range + "&timeZoneId=GMT%20Standard%20Time",
+                "/api/history" + Range + "&timeZoneId=Asia%2FKolkata",
+                "/api/history" + Range + "&timeZoneId=Tokyo%20Standard%20Time",
+                "/api/history" + Range + "&timeZoneId=Asia%2FHong_Kong",
                 "/api/scope-history" + Range + "&basis=local_proxy&timeZoneId=China%20Standard%20Time",
                 "/api/scope-history" + Range + "&basis=actual_member&timeZoneId=UTC&nodeKey=scope:1",
                 Month + "&nodeName=Synthetic%20A%202x", Month + "&page=1&pageSize=2",
                 .. probes ? new[] { History + "&basis=probe_urltest_member" } : Array.Empty<string>()
             ];
             var expected = new Dictionary<string, string>();
-            string[] bypass = ["/api/export" + Range, "/api/history" + Range + "&timeZoneId=Europe%2FLondon",
+            string[] bypass = ["/api/export" + Range, "/api/history" + Range + "&timeZoneId=Europe%2FParis",
+                "/api/history?start=2006-11-01&end=2006-11-02&timeZoneId=Europe%2FLondon",
                 .. probes ? new[] { Month } : Array.Empty<string>()];
             await using (var baseline = await Open(null))
             {

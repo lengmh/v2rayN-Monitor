@@ -13,7 +13,6 @@ public sealed partial class ScopeLedger : IDisposable
     private const long Minute = TimeSpan.TicksPerMinute;
     internal const long ShortInterval = 10 * TimeSpan.TicksPerSecond;
     private readonly LedgerGate gate;
-    internal LedgerGate.Collection BeginCollection() => gate.Collect();
     private readonly SqliteConnection connection;
     public HistoryRetention Retention => new(connection, gate, scopes: true, display, SupportsHistorySummaries);
     private readonly TrafficDisplayStore? display;
@@ -98,9 +97,9 @@ public sealed partial class ScopeLedger : IDisposable
         return new ScopeLedger(path);
     }
 
-    public ScopeCommit Accept(ScopeBatch batch) => Accept(batch, out _);
+    public ScopeCommit Accept(ScopeBatch batch) => Accept(batch, false, out _, out _);
 
-    internal ScopeCommit Accept(ScopeBatch batch, out TimeSpan commitTime)
+    internal ScopeCommit Accept(ScopeBatch batch, bool completeDirectory, out TimeSpan gateWait, out TimeSpan commitTime)
     {
         commitTime = TimeSpan.Zero;
         ArgumentNullException.ThrowIfNull(batch);
@@ -115,23 +114,39 @@ public sealed partial class ScopeLedger : IDisposable
         readings = readings.OrderBy(x => x.Scope.Basis, StringComparer.Ordinal)
             .ThenBy(x => x.Scope.IdentityKind, StringComparer.Ordinal)
             .ThenBy(x => x.Scope.IdentityValue, StringComparer.Ordinal).ToArray();
-        if (readings.Select(x => Identity(x.Scope)).Distinct().Count() != readings.Length)
+        var identities = readings.Select(x => Identity(x.Scope)).ToHashSet();
+        if (identities.Count != readings.Length)
             throw new ArgumentException("Duplicate measurement scope.", nameof(batch));
         var tagged = readings.Where(x => x.Scope.OutboundTag is not null).ToArray();
         if (tagged.Select(x => (x.Scope.Basis, x.Scope.OutboundTag)).Distinct().Count() != tagged.Length)
             throw new ArgumentException("A counter tag cannot represent two identities in the same basis.", nameof(batch));
-        var retired = batch.RetiredScopeIds.Order().ToArray();
+        var retired = completeDirectory ? [] : batch.RetiredScopeIds.Order().ToArray();
         if (retired.Any(x => x <= 0) || retired.Distinct().Count() != retired.Length)
             throw new ArgumentException("Invalid retirement list.", nameof(batch));
         var at = batch.At.UtcTicks;
-        var fingerprint = XrayParser.Hash(JsonSerializer.Serialize(new
-        {
-            batch.InstanceId, batch.SessionId, batch.Generation, At = at, Readings = readings, Retired = retired
-        }));
+        var waiting = Stopwatch.GetTimestamp();
         using (gate.Collect())
         {
+            gateWait = Stopwatch.GetElapsedTime(waiting);
             ThrowIfDisposed();
             using var transaction = connection.BeginTransaction();
+            // The unique identity index covers all four columns. Read only this
+            // instance, once, in the same snapshot used for replay detection.
+            var omitted = new List<long>();
+            using (var command = Command(transaction, """
+                SELECT scope_id,basis,identity_kind,identity_value FROM measurement_scopes
+                WHERE instance_id=$instance;
+                """, ("$instance", batch.InstanceId)))
+            using (var reader = command.ExecuteReader())
+                while (reader.Read())
+                    if (!identities.Contains((reader.GetString(1), reader.GetString(2), reader.GetString(3))))
+                        omitted.Add(reader.GetInt64(0));
+            omitted.Sort();
+            if (completeDirectory) retired = omitted.ToArray();
+            var fingerprint = XrayParser.Hash(JsonSerializer.Serialize(new
+            {
+                batch.InstanceId, batch.SessionId, batch.Generation, At = at, Readings = readings, Retired = retired
+            }));
             using (var command = Command(transaction,
                 "SELECT at_ticks,fingerprint FROM scope_batches WHERE instance_id=$instance;", ("$instance", batch.InstanceId)))
             using (var reader = command.ExecuteReader())
@@ -142,13 +157,11 @@ public sealed partial class ScopeLedger : IDisposable
                     throw new ArgumentException("Stale or conflicting complete batch.", nameof(batch));
                 }
 
+            // Explicit batches must still name every omitted scope, including
+            // unavailable-first and already-invalid ones, and no foreign IDs.
+            if (!completeDirectory && !omitted.SequenceEqual(retired))
+                throw new ArgumentException("The complete directory must explicitly retire every omitted cursor.", nameof(batch));
             var ids = readings.Select(x => Register(transaction, batch.InstanceId, x.Scope)).ToArray();
-            var active = ids.ToHashSet();
-            var directory = new HashSet<long>();
-            using (var command = Command(transaction,
-                "SELECT scope_id FROM measurement_scopes WHERE instance_id=$instance;", ("$instance", batch.InstanceId)))
-            using (var reader = command.ExecuteReader())
-                while (reader.Read()) directory.Add(reader.GetInt64(0));
             var known = new Dictionary<long, Cursor>();
             using (var command = Command(transaction, """
                 SELECT c.scope_id,c.session_id,c.generation,c.at_ticks,c.upload,c.download,c.interrupted,c.continuity_valid
@@ -158,10 +171,6 @@ public sealed partial class ScopeLedger : IDisposable
                 while (reader.Read())
                     known.Add(reader.GetInt64(0), new(reader.GetString(1), reader.GetString(2), reader.GetInt64(3),
                         reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6) != 0, reader.GetInt64(7) != 0));
-            // Include unavailable-first and already-invalid scopes until they return.
-            if (retired.Any(x => !directory.Contains(x) || active.Contains(x)) ||
-                !directory.Where(x => !active.Contains(x)).Order().SequenceEqual(retired))
-                throw new ArgumentException("The complete directory must explicitly retire every omitted cursor.", nameof(batch));
             if (known.Values.Any(x => at <= x.At))
                 throw new ArgumentException("Batch does not advance all persisted cursors.", nameof(batch));
 

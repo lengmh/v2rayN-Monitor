@@ -93,6 +93,7 @@ try
         if (before != Digest(path)) throw new Exception("Unexpected changes to the main database");
     }
     Console.WriteLine($"PASS: {checks} full ScopeHistory comparisons, v2/v3 with and without display snapshots.");
+    CheckCalendars(root.FullName, binary);
     await RuntimeChecks.Run(root.FullName, binary, Seed, start);
     await ConcurrentHistory.Run(root.FullName, binary, SeedWindow, extended: false);
     CheckSummaries(root.FullName, binary);
@@ -247,6 +248,33 @@ static void Seed(ScopeLedger ledger, bool probes, DateTimeOffset start)
         if (probes) readings.Add(new(probe with { CapturedName = new(t < 3 ? "Synthetic old probe 2x" : "Synthetic A") }, t * 6, t * 7));
         ledger.Accept(new("synthetic", "process", "generation", start.AddSeconds(t), readings, []));
     }
+}
+
+static void CheckCalendars(string directory, string binary)
+{
+    // Each fixture straddles a clock transition or local midnight.
+    (string Zone, string Start)[] changes = [
+        ("America/Los_Angeles", "2026-03-08T09:58Z"), ("America/Los_Angeles", "2026-11-01T08:58Z"),
+        ("Europe/London", "2026-03-29T00:58Z"), ("Europe/London", "2026-10-25T00:58Z"),
+        ("Asia/Tokyo", "2025-12-31T14:58Z"), ("Asia/Hong_Kong", "2025-12-31T15:58Z"),
+        ("Asia/Kolkata", "2025-12-31T18:28Z")
+    ];
+    var count = 0;
+    foreach (var (zone, iso) in changes)
+    {
+        var start = DateTimeOffset.Parse(iso, CultureInfo.InvariantCulture);
+        var path = Path.Combine(directory, $"calendar-{count}.db");
+        using var ledger = ScopeLedger.CreateNew(path, true, true);
+        Seed(ledger, true, start);
+        using var reader = StartReader(binary, path);
+        foreach (var bucket in new[] { "hour", "day", "week", "month", "year" })
+        {
+            Compare(ledger, reader, new("local_proxy", start, start.AddDays(2), zone, bucket), 1);
+            count++;
+        }
+        Finish(reader);
+    }
+    Console.WriteLine($"PASS: {count} synthetic calendar comparisons at DST and midnight boundaries.");
 }
 
 static void SeedBenchmark(string path, DateTimeOffset end) => SeedWindow(path, end, 45, false);

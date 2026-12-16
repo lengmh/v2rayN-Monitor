@@ -43,8 +43,11 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
     {
         cancellationToken.ThrowIfCancellationRequested();
         var zone = TimeZoneInfo.TryConvertWindowsIdToIanaId(query.TimeZoneId, out var iana) ? iana : query.TimeZoneId;
+        if (zone == "Asia/Calcutta") zone = "Asia/Kolkata";
         // Restrict the experiment to calendar rules covered by the comparison fixtures.
-        if (zone is not ("UTC" or "Etc/UTC" or "Asia/Shanghai" or "America/New_York") ||
+        if (zone is not ("UTC" or "Etc/UTC" or "Asia/Shanghai" or "America/New_York" or
+            "Asia/Hong_Kong" or "Asia/Tokyo" or "Asia/Kolkata" or
+            "America/Los_Angeles" or "Europe/London") ||
             query.Start.UtcDateTime.Year < 2007 || !gate.Wait(0)) return null;
         try
         {
