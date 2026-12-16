@@ -90,14 +90,19 @@ internal static class RuntimeChecks
                 expected[History] = fresh;
             }
             if (!probes) continue;
-            await using (var server = await Open(options with { Idle = TimeSpan.FromMilliseconds(150) }))
+            // Exercise repeated one-shot timers with a fractional millisecond
+            // remainder. An early callback must not lose its rearmed wake.
+            await using (var server = await Open(options with { Idle = TimeSpan.FromMilliseconds(150.8) }))
             {
                 using var client = await Login(server);
                 var reader = server.RustHistory!;
-                Check(await client.GetStringAsync(History) == expected[History], "Unexpected first read");
-                await WaitUntil(() => !reader.Running && !reader.Busy);
-                Check(await client.GetStringAsync(History) == expected[History] &&
-                    reader is { Starts: 2, Reads: 2 }, "Reader did not restart after idle");
+                for (var cycle = 1; cycle <= 4; cycle++)
+                {
+                    Check(await client.GetStringAsync(History) == expected[History] &&
+                        reader.Starts == cycle && reader.Reads == cycle && reader.Failures == 0,
+                        "Reader did not start cleanly after idle");
+                    await WaitUntil(() => !reader.Running && !reader.Busy);
+                }
             }
             foreach (var bad in new[] { options with { Executable = db + ".missing" }, options with { Sha256 = new string('0', 64) } })
             {

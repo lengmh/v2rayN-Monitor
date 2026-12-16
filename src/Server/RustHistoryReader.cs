@@ -79,8 +79,8 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
             if (worker is not null)
             {
                 lastUse = Stopwatch.GetTimestamp();
-                idle ??= new Timer(ReleaseIdle);
-                idle.Change(options.Idle, Timeout.InfiniteTimeSpan);
+                idle ??= new Timer(state => _ = ReleaseIdleAsync());
+                ArmIdle(options.Idle);
             }
             gate.Release();
         }
@@ -133,14 +133,21 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
         return JsonSerializer.Deserialize<Reply>(response, Wire);
     }
 
-    private void ReleaseIdle(object? state)
+    // Timer truncates fractions of a millisecond. Rounding up avoids rearming
+    // for zero when the previous callback ran just before the deadline.
+    private void ArmIdle(TimeSpan delay) =>
+        idle!.Change((long)Math.Ceiling(delay.TotalMilliseconds), Timeout.Infinite);
+
+    private async Task ReleaseIdleAsync()
     {
-        if (!gate.Wait(0)) return;
+        // Never discard the only wake when callbacks overlap. A query may
+        // have refreshed lastUse or disposed the worker while we waited.
+        await gate.WaitAsync().ConfigureAwait(false);
         try
         {
             if (worker is null) return;
             var remaining = options.Idle - Stopwatch.GetElapsedTime(lastUse);
-            if (remaining > TimeSpan.Zero) idle!.Change(remaining, Timeout.InfiniteTimeSpan);
+            if (remaining > TimeSpan.Zero) ArmIdle(remaining);
             else Reset();
         }
         finally { gate.Release(); }
