@@ -39,6 +39,7 @@ public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int
     // Local diagnostics only. Neither persisted in retention.json nor sent over HTTP.
     [JsonIgnore] public TimeSpan LongestDayLock => SlowestDay.Total;
     [JsonIgnore] public DayCleanupTiming SlowestDay { get; init; }
+    [JsonIgnore] public TimeSpan LongestDayCommit { get; init; }
     [JsonIgnore] public TimeSpan WindowWait { get; init; }
     [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
     [JsonIgnore] public int CheckpointCount { get; init; }
@@ -100,7 +101,7 @@ public sealed class HistoryRetention
                 lock (gate.Maintenance)
                 {
                     stop.ThrowIfCancellationRequested();
-                    if (!CheckpointDue(probe, threshold)) continue;
+                    if (WalStatus(probe) is not { } status || status.Frames - status.Copied < threshold) continue;
                     Checkpoint(wal, stop);
                 }
             }
@@ -144,46 +145,90 @@ public sealed class HistoryRetention
             // A live server already disabled native checkpoints. Preserve a lower
             // caller-specified threshold, and otherwise bound batches to 1000 frames.
             var threshold = original is > 0 and < 1000 ? original : 1000;
-            try { return Clean(policy, plan, zone, cancellationToken, committed, wal, threshold); }
+            const int defaultCache = -2000; // Bundled SQLite, in KiB.
+            var raisedCache = false;
+            try
+            {
+                // Deleting display rows and their index can evict the live
+                // minute/cursor pages and spill a dirty page more than once.
+                // Only borrow cache on the bundled default writer, never on
+                // offline copies or a connection with a custom cache budget.
+                if (wal is not null && plan.WouldDelete && display is not null)
+                    lock (gate)
+                    {
+                        if (gate.CheckpointWake is not null && Scalar("PRAGMA cache_size") == defaultCache)
+                        {
+                            Execute("PRAGMA cache_size=-16384");
+                            raisedCache = true;
+                        }
+                    }
+                return Clean(policy, plan, zone, cancellationToken, committed, wal, threshold);
+            }
             finally
             {
                 if (wal is not null)
-                    lock (gate) Execute($"PRAGMA wal_autocheckpoint={original}");
+                    lock (gate)
+                    {
+                        try { if (raisedCache) Execute($"PRAGMA cache_size={defaultCache}"); }
+                        finally { Execute($"PRAGMA wal_autocheckpoint={original}"); }
+                    }
             }
         }
     }
 
-    private static bool CheckpointDue(SqliteCommand probe, long threshold)
+    private static (long Frames, long Copied)? WalStatus(SqliteCommand probe)
     {
         using var status = probe.ExecuteReader();
-        return status.Read() && status.GetInt64(0) == 0 && status.GetInt64(1) - status.GetInt64(2) >= threshold;
+        if (!status.Read() || status.GetInt64(0) != 0) return null;
+        var frames = status.GetInt64(1);
+        var copied = status.GetInt64(2);
+        return copied >= 0 && frames >= copied ? (frames, copied) : null;
     }
 
     private HistoryCleanup Clean(HistoryPolicy policy, HistoryPreview plan, TimeZoneInfo zone,
         CancellationToken cancellationToken, Action<DateOnly>? committed, SqliteConnection? wal, long threshold)
     {
         var longest = default(DayCleanupTiming);
+        var longestCommit = TimeSpan.Zero;
         var windowWait = TimeSpan.Zero;
         var alreadyWaited = false;
         var checkpointTime = TimeSpan.Zero;
         var checkpoints = 0;
         using var probe = wal?.CreateCommand();
         if (probe is not null) probe.CommandText = "PRAGMA main.wal_checkpoint(NOOP)";
-        // Each day is still committed synchronously. Avoid a second disk flush
-        // for every small deletion or 128-page vacuum. Always drain once at the end.
-        void Flush(bool last = false, bool truncate = false)
+        long initialCommits;
+        lock (gate) initialCommits = gate.CollectionCommits;
+        long pinnedThrough = 0;
+        void Flush(bool last = false)
         {
-            if (probe is null || !last && !CheckpointDue(probe, threshold)) return;
+            if (probe is null || wal is null) return;
+            // An active reader can pin old frames across many daily commits.
+            // Only count that backlog once. A complete checkpoint resets
+            // the budget even if a new WAL grows to exactly the same length.
+            if (!last)
+            {
+                if (WalStatus(probe) is not { } status) return;
+                if (status.Frames < pinnedThrough || status.Copied == status.Frames) pinnedThrough = 0;
+                if (status.Frames - Math.Max(status.Copied, pinnedThrough) < threshold) return;
+            }
+            bool truncate;
+            lock (gate)
+            {
+                gate.YieldToCollectors(cancellationToken);
+                // A long day can end just before the next sample. Let that
+                // sample commit before starting background disk I/O too.
+                var waiting = Stopwatch.GetTimestamp();
+                if (gate.WaitForWindow(cancellationToken)) windowWait += Stopwatch.GetElapsedTime(waiting);
+                truncate = last && gate.CollectionCommits == initialCommits && !gate.RecentCollection;
+            }
             var started = Stopwatch.GetTimestamp();
-            Checkpoint(wal, cancellationToken, finish: truncate);
+            pinnedThrough = Checkpoint(wal, cancellationToken, finish: truncate);
             checkpointTime += Stopwatch.GetElapsedTime(started);
             checkpoints++;
         }
         var usage = plan.Usage;
         DateOnly? through = null;
         var days = 0;
-        long initialCommits;
-        lock (gate) initialCommits = gate.CollectionCommits;
         bool indexed = false;
         if (display?.Compact == true)
         {
@@ -242,13 +287,15 @@ public sealed class HistoryRetention
                 var committing = Stopwatch.GetTimestamp();
                 tx.Commit();
                 var completed = Stopwatch.GetTimestamp();
+                var commit = Stopwatch.GetElapsedTime(committing, completed);
+                if (commit > longestCommit) longestCommit = commit;
                 alreadyWaited = false;
                 through = day;
                 days++;
                 if (Stopwatch.GetElapsedTime(acquired, completed) > longest.Total)
                     longest = new(Stopwatch.GetElapsedTime(acquired, planned), Stopwatch.GetElapsedTime(planned, begun),
                         Stopwatch.GetElapsedTime(begun, ranges), Stopwatch.GetElapsedTime(ranges, displayed),
-                        Stopwatch.GetElapsedTime(displayed, committing), Stopwatch.GetElapsedTime(committing, completed));
+                        Stopwatch.GetElapsedTime(displayed, committing), commit);
             }
             committed?.Invoke(through.Value);
             Flush();
@@ -273,23 +320,20 @@ public sealed class HistoryRetention
             }
             Flush();
         }
-        if (days > 0 || reclaimed)
-        {
-            bool quiet;
-            lock (gate) quiet = gate.CollectionCommits == initialCommits && !gate.NearNextCollection;
-            // Do not compete with a live collector for TRUNCATE's writer lock.
-            Flush(last: true, truncate: quiet);
-        }
+        if (days > 0 || reclaimed) Flush(last: true);
         return new(plan.Usage, usage, days, through)
-            { SlowestDay = longest, WindowWait = windowWait, CheckpointTime = checkpointTime, CheckpointCount = checkpoints };
+        {
+            SlowestDay = longest, LongestDayCommit = longestCommit, WindowWait = windowWait,
+            CheckpointTime = checkpointTime, CheckpointCount = checkpoints
+        };
     }
 
     // PASSIVE copies available WAL pages without taking the writer lock. A reader
     // may still pin a large cleanup backlog. Give it a bounded chance to finish
     // before re-enabling auto-checkpoint on the collector. Never chase new writes.
-    private void Checkpoint(SqliteConnection? wal, CancellationToken token, bool finish = false)
+    // Return the last frame only when PASSIVE actually reported a pinned tail.
+    private long Checkpoint(SqliteConnection wal, CancellationToken token, bool finish = false)
     {
-        if (wal is null) return;
         using var command = wal.CreateCommand();
         command.CommandText = "PRAGMA wal_checkpoint(PASSIVE)";
         var start = Environment.TickCount64;
@@ -297,17 +341,13 @@ public sealed class HistoryRetention
         while (true)
         {
             token.ThrowIfCancellationRequested();
-            long frames, copied;
+            (long Frames, long Copied)? status;
             Interlocked.Increment(ref gate.CheckpointEpoch);
-            try
-            {
-                using var result = command.ExecuteReader();
-                if (!result.Read() || !finish || result.GetInt64(0) != 0) return;
-                frames = result.GetInt64(1);
-                copied = result.GetInt64(2);
-            }
+            try { status = WalStatus(command); }
             finally { Interlocked.Increment(ref gate.CheckpointEpoch); }
-            if (frames < 0) return;
+            if (status is null) return 0;
+            var (frames, copied) = status.Value;
+            if (!finish) return copied < frames ? frames : 0;
             if (copied == frames)
             {
                 // No pending backfill. Skip truncation if another reader or writer is active.
@@ -315,10 +355,10 @@ public sealed class HistoryRetention
                 Interlocked.Increment(ref gate.CheckpointEpoch);
                 try { command.ExecuteNonQuery(); }
                 finally { Interlocked.Increment(ref gate.CheckpointEpoch); }
-                return;
+                return 0;
             }
             target ??= frames;
-            if (frames < target || target - copied < 32 || Environment.TickCount64 - start >= 1000) return;
+            if (frames < target || target - copied < 32 || Environment.TickCount64 - start >= 1000) return frames;
             token.WaitHandle.WaitOne(25);
         }
     }

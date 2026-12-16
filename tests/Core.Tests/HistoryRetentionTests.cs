@@ -129,8 +129,10 @@ public sealed class HistoryRetentionTests : IDisposable
         Assert.Equal(1500L, Sql("SELECT count(*) FROM ui_display_records"));
     }
 
-    [Fact]
-    public void SmallDaysShareACheckpointAndRemainSeparateCommits()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SmallDaysObserveCheckpointPolicyAndRemainSeparateCommits(bool everyDay)
     {
         using var ledger = new Ledger(PathOf());
         var start = Today.UtcDateTime.Date.AddDays(-9).Ticks;
@@ -139,12 +141,16 @@ public sealed class HistoryRetentionTests : IDisposable
             INSERT INTO minutes SELECT {start}+value*864000000000,'node',7,11,0,1
                 FROM json_each('[0,1,2,3,4,5,6,7]');
             """);
+        if (everyDay) Assert.Equal(1, WriterPragma(ledger, "wal_autocheckpoint=1"));
         var observed = 0;
         var result = ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc,
             committed: _ => Assert.Equal(8L - ++observed, Sql("SELECT count(*) FROM minutes")));
         Assert.Equal(8, observed);
-        Assert.Equal(1, result.CheckpointCount);
-        Assert.True(result.LongestDayLock > TimeSpan.Zero);
+        if (everyDay) Assert.True(result.CheckpointCount >= observed);
+        else Assert.Equal(1, result.CheckpointCount);
+        Assert.True(result.LongestDayLock >= result.LongestDayCommit);
+        Assert.True(result.LongestDayCommit >= result.SlowestDay.Commit);
+        Assert.DoesNotContain("LongestDayCommit", System.Text.Json.JsonSerializer.Serialize(result));
         Assert.DoesNotContain("Checkpoint", System.Text.Json.JsonSerializer.Serialize(result));
     }
 
@@ -217,6 +223,115 @@ public sealed class HistoryRetentionTests : IDisposable
                 Assert.DoesNotContain("SlowestDay", json);
                 Assert.DoesNotContain("WindowWait", json);
             }
+        }
+        finally
+        {
+            pause.Cancel();
+            shutdown.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    private static long WriterPragma(object ledger, string pragma)
+    {
+        var writer = (SqliteConnection)ledger.GetType().GetField("connection",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+        using var command = writer.CreateCommand();
+        command.CommandText = "PRAGMA " + pragma;
+        return (long)command.ExecuteScalar()!;
+    }
+
+    [Fact]
+    public void PinnedBacklogDoesNotTriggerAnotherCheckpointForEverySmallDay()
+    {
+        using var ledger = new Ledger(PathOf());
+        var start = Today.UtcDateTime.Date.AddDays(-41).Ticks;
+        Sql($"""
+            INSERT INTO nodes VALUES('node','synthetic','node','Synthetic');
+            WITH RECURSIVE days(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM days WHERE n<39)
+            INSERT INTO minutes SELECT {start}+n*864000000000,'node',7,11,0,1 FROM days;
+            """);
+        Assert.Equal(0, WriterPragma(ledger, "wal_checkpoint(TRUNCATE)"));
+        Assert.Equal(32, WriterPragma(ledger, "wal_autocheckpoint=32"));
+        using var reader = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = PathOf(), Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        reader.Open();
+        using var pin = reader.BeginTransaction(deferred: true);
+        using var query = reader.CreateCommand();
+        query.Transaction = pin;
+        query.CommandText = "SELECT count(*) FROM minutes";
+        Assert.Equal(40L, query.ExecuteScalar());
+        var observed = 0;
+        var result = ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, committed: _ =>
+        {
+            if (++observed == 1) ledger.Accept(new("live", "a", "Synthetic", "s", "g", Today, 0, 0));
+        });
+        Assert.Equal(40, result.Days);
+        Assert.Equal(40L, query.ExecuteScalar());
+        Assert.Equal(0L, Sql("SELECT count(*) FROM minutes"));
+        Assert.InRange(result.CheckpointCount, 2, 12);
+        Assert.Equal(32, WriterPragma(ledger, "wal_autocheckpoint"));
+        pin.Commit();
+        Assert.Equal(0, WriterPragma(ledger, "wal_checkpoint(TRUNCATE)"));
+    }
+
+    [Theory]
+    [InlineData("finish")]
+    [InlineData("cancel")]
+    [InlineData("failure")]
+    [InlineData("custom")]
+    public async Task LiveDayCacheAndCheckpointRespectTheNextCollection(string outcome)
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        // The fake clock must first be sampled at the checkpoint, not the vacuum.
+        Sql("PRAGMA auto_vacuum=NONE; VACUUM;");
+        var clock = new CollectionClock();
+        using var ledger = new ScopeLedger(PathOf(), clock);
+        using var shutdown = new CancellationTokenSource();
+        using var pause = new CancellationTokenSource();
+        var cleaner = ledger.Retention;
+        var worker = cleaner.RunCheckpointsAsync(shutdown.Token);
+        try
+        {
+            if (outcome == "custom") WriterPragma(ledger, "cache_size=-512; PRAGMA cache_size");
+            var original = WriterPragma(ledger, "cache_size");
+            ScopeBatch Sample(int n) => new("synthetic", "s", "g", Today.AddSeconds(n),
+                [new(new("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a"), n, 0)], []);
+            ledger.Accept(Sample(0));
+            Sql($"INSERT INTO scope_minutes VALUES({Today.AddDays(-2).UtcTicks},1,1,0,0,1)");
+            long during = 0;
+            var cleanup = Task.Run(() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token,
+                committed: _ =>
+                {
+                    during = WriterPragma(ledger, "cache_size");
+                    if (outcome == "failure") throw new IOException("synthetic failure");
+                    Volatile.Write(ref clock.Milliseconds, 850);
+                }));
+            if (outcome == "failure")
+                await Assert.ThrowsAsync<IOException>(() => cleanup);
+            else
+            {
+                await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                if (outcome == "cancel")
+                {
+                    pause.Cancel();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cleanup);
+                }
+                else
+                {
+                    Assert.Equal("committed", ledger.Accept(Sample(1)).Status);
+                    var result = await cleanup.WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.True(result.WindowWait > TimeSpan.Zero);
+                    Assert.Equal(1, result.CheckpointCount);
+                    Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"));
+                }
+            }
+            Assert.Equal(original, WriterPragma(ledger, "cache_size"));
+            Assert.Equal(2, WriterPragma(ledger, "synchronous"));
+            Assert.Equal(0, WriterPragma(ledger, "wal_autocheckpoint"));
+            if (outcome == "custom") Assert.Equal(original, during);
+            else Assert.InRange(during, -16384, -8192);
+            Assert.Equal(0L, Sql($"SELECT count(*) FROM scope_minutes WHERE start_ticks<{Today.UtcTicks}"));
         }
         finally
         {

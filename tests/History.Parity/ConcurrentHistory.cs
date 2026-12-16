@@ -14,10 +14,11 @@ internal static partial class ConcurrentHistory
 
     private static string Detail(ScopeWriteProfile p)
     {
-        if (p.Remaining < TimeSpan.Zero) throw new Exception("Overlapping transaction timings");
+        if (p.Remaining < TimeSpan.Zero || p.MinuteAllocation < TimeSpan.Zero) throw new Exception("Overlapping transaction timings");
         return $"body directory/register/load/display/allocate/rest {p.Directory.TotalMilliseconds:F2}/" +
             $"{p.Registration.TotalMilliseconds:F2}/{p.CursorLoad.TotalMilliseconds:F2}/{p.DisplayCursor.TotalMilliseconds:F2}/" +
             $"{p.Allocation.TotalMilliseconds:F2}/{p.Remaining.TotalMilliseconds:F2} ms, " +
+            $"allocation minute/display {p.MinuteAllocation.TotalMilliseconds:F2}/{p.DisplayAllocation.TotalMilliseconds:F2} ms, " +
             $"cache misses/written pages {p.CacheMisses}/{p.PagesWritten}, " +
             $"checkpoint overlap body/commit {p.BodyDuringCheckpoint}/{p.CommitDuringCheckpoint}";
     }
@@ -179,7 +180,10 @@ internal static partial class ConcurrentHistory
                 return $"{Quantile(values.Select(w => w.Ms).ToList(), 95):F2}/{peak.Ms:F2} ms " +
                     $"(peak gate/commit/other {p.Gate.TotalMilliseconds:F2}/{p.Commit.TotalMilliseconds:F2}/{Math.Max(0, other):F2} ms) " +
                     $"(other begin/body/outside {p.Begin.TotalMilliseconds:F2}/{p.Body.TotalMilliseconds:F2}/{Math.Max(0, outside):F2} ms) " +
-                    $"({Detail(p)})";
+                    $"({Detail(p)}), " +
+                    $"gate p95/max {TailTimes(values.Select(w => w.Profile.Gate.TotalMilliseconds).ToList())}, " +
+                    $"commit p95/max {TailTimes(values.Select(w => w.Profile.Commit.TotalMilliseconds).ToList())}, " +
+                    $"commits overlapping checkpoint {values.Count(w => w.Profile.CommitDuringCheckpoint)}";
             }
             var completed = server.LastCleanup ?? throw new Exception("Missing cleanup measurements");
             Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, " +
@@ -233,6 +237,7 @@ internal static partial class ConcurrentHistory
         return $"longest day lock {result.LongestDayLock.TotalMilliseconds:F1} ms " +
             $"(plan/begin/ranges/display/summaries/commit {d.Plan.TotalMilliseconds:F1}/{d.Begin.TotalMilliseconds:F1}/" +
             $"{d.Ranges.TotalMilliseconds:F1}/{d.Display.TotalMilliseconds:F1}/{d.Summaries.TotalMilliseconds:F1}/{d.Commit.TotalMilliseconds:F1} ms), " +
+            $"max day commit {result.LongestDayCommit.TotalMilliseconds:F1} ms, " +
             $"collection window wait {result.WindowWait.TotalMilliseconds:F1} ms";
     }
 
@@ -266,6 +271,8 @@ internal static partial class ConcurrentHistory
         }
         return count;
     }
+
+    private static string TailTimes(List<double> values) => $"{Quantile(values, 95):F2}/{values.Max():F2} ms";
 
     private static double Quantile(List<double> times, int percentile) =>
         times.Order().ElementAt((times.Count * percentile + 99) / 100 - 1);

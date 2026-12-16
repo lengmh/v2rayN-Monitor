@@ -79,15 +79,11 @@ internal sealed class LedgerGate
     // work early in that interval, or let the next sample through first.
     // A stopped or slow collector must not stall retention indefinitely.
     // Called with the writer gate held and no open transaction.
-    internal bool NearNextCollection
-    {
-        get
-        {
-            if (CheckpointWake is null || CollectionCommits == 0) return false;
-            var age = clock.GetElapsedTime(lastCollection);
-            return age >= TimeSpan.FromMilliseconds(250) && age < TimeSpan.FromMilliseconds(1500);
-        }
-    }
+    private TimeSpan? CollectionAge => CheckpointWake is not null && CollectionCommits != 0
+        ? clock.GetElapsedTime(lastCollection) : null;
+    internal bool RecentCollection => CollectionAge < TimeSpan.FromMilliseconds(1500);
+    internal bool NearNextCollection => CollectionAge is { } age &&
+        age >= TimeSpan.FromMilliseconds(250) && age < TimeSpan.FromMilliseconds(1500);
 
     internal bool WaitForWindow(CancellationToken token)
     {

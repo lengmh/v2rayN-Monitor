@@ -24,7 +24,10 @@ internal static partial class ConcurrentHistory
         var remaining = days;
         long peakWal = 0, peakReader = 0;
         var latency = new List<double>();
-        double maxWait = 0, maxCommit = 0, peakMs = 0;
+        var gateTimes = new List<double>();
+        var commitTimes = new List<double>();
+        var overlaps = 0;
+        double peakMs = 0;
         ScopeWriteProfile? peak = null;
         string expected;
         var clock = new Stopwatch();
@@ -57,8 +60,9 @@ internal static partial class ConcurrentHistory
                         if (i > 0)
                         {
                             latency.Add(elapsed);
-                            maxWait = Math.Max(maxWait, profile.Gate.TotalMilliseconds);
-                            maxCommit = Math.Max(maxCommit, profile.Commit.TotalMilliseconds);
+                            gateTimes.Add(profile.Gate.TotalMilliseconds);
+                            commitTimes.Add(profile.Commit.TotalMilliseconds);
+                            if (profile.CommitDuringCheckpoint) overlaps++;
                             if (elapsed > peakMs) { peakMs = elapsed; peak = profile; }
                         }
                         Volatile.Write(ref submitted, i);
@@ -157,7 +161,8 @@ internal static partial class ConcurrentHistory
             throw new Exception("Steady history failed to resume");
         Console.WriteLine($"PASS: steady {clock.Elapsed.TotalSeconds:F1} s, {submitted} writes, {reads} HTTP reads, " +
             $"3 cleanups, {remaining} historical dates retained, write p50/p95/max {Quantile(latency, 50):F2}/" +
-            $"{Quantile(latency, 95):F2}/{peakMs:F2} ms, max gate {maxWait:F2} ms, max commit {maxCommit:F2} ms, " +
+            $"{Quantile(latency, 95):F2}/{peakMs:F2} ms, gate p95/max {TailTimes(gateTimes)}, " +
+            $"commit p95/max {TailTimes(commitTimes)}, commits overlapping checkpoint {overlaps}, " +
             $"slowest gate/begin/body/commit {peak!.Gate.TotalMilliseconds:F2}/{peak.Begin.TotalMilliseconds:F2}/" +
             $"{peak.Body.TotalMilliseconds:F2}/{peak.Commit.TotalMilliseconds:F2} ms ({Detail(peak)}), " +
             $"sampled peak WAL {peakWal / 1048576.0:F2} MiB, reader {peakReader / 1048576.0:F1} MiB, reopen and replay verified.");

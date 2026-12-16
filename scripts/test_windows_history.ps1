@@ -146,13 +146,11 @@ try {
         # Four concurrent histories and three live cancellation/restart checks.
         if ($summary.Count -ne $before + 7) { throw "Incomplete load round $i." }
     }
-    if ($Extended) {
-        $stage = 'one-second collection cadence'
-        $before = $summary.Count
-        dotnet run --no-build --project tests/History.Parity -c Release -- $reader --paced |
-            ForEach-Object { Save-Measurements $_ }
-        if ($summary.Count -ne $before + 1) { throw 'Missing one-second collection control.' }
-    }
+    $stage = 'one-second collection cadence'
+    $before = $summary.Count
+    dotnet run --no-build --project tests/History.Parity -c Release -- $reader --paced |
+        ForEach-Object { Save-Measurements $_ }
+    if ($summary.Count -ne $before + 1) { throw 'Missing one-second collection control.' }
     $stage = 'continuous history'
     $before = $summary.Count
     Write-Host "Checking one reader, one-second writes and three retention passes over $SteadySeconds seconds..."

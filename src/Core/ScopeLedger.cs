@@ -249,7 +249,7 @@ public sealed partial class ScopeLedger : IDisposable
                     else
                     {
                         var allocating = profile is null ? 0 : Stopwatch.GetTimestamp();
-                        Allocate(transaction, previous.At, at, id, up, down, captured);
+                        Allocate(transaction, previous.At, at, id, up, down, captured, profile);
                         if (profile is not null) profile.Allocation += Stopwatch.GetElapsedTime(allocating);
                         status = "recorded";
                     }
@@ -825,7 +825,8 @@ public sealed partial class ScopeLedger : IDisposable
         return reader.GetInt64(0);
     }
 
-    private void Allocate(SqliteTransaction transaction, long start, long end, long id, long upload, long download, string? captured)
+    private void Allocate(SqliteTransaction transaction, long start, long end, long id, long upload, long download,
+        string? captured, ScopeWriteProfile? profile)
     {
         long allocatedUp = 0, allocatedDown = 0;
         var approximate = MinuteStart(start) != MinuteStart(end - 1);
@@ -848,7 +849,12 @@ public sealed partial class ScopeLedger : IDisposable
                 """, ("$at", minute), ("$id", id), ("$up", sliceUp), ("$down", sliceDown),
                 ("$approximate", approximate ? 1 : 0));
             if (update.ExecuteNonQuery() != 1) throw new OverflowException("Minute byte sum exceeds Int64.");
-            display?.Add(transaction, "scope:" + id, minute, minute + Minute, sliceUp, sliceDown, captured);
+            if (display is not null && captured is not null)
+            {
+                var started = profile is null ? 0 : Stopwatch.GetTimestamp();
+                display.Add(transaction, "scope:" + id, minute, minute + Minute, sliceUp, sliceDown, captured);
+                if (profile is not null) profile.DisplayAllocation += Stopwatch.GetElapsedTime(started);
+            }
             allocatedUp = cumulativeUp; allocatedDown = cumulativeDown; from = to;
         }
     }

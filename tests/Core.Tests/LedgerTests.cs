@@ -1632,7 +1632,9 @@ public sealed class LedgerTests : IDisposable
         var result = ScopeCollector.Commit(ledger, batch, out var timing);
         Assert.Equal("committed", result.Status);
         Assert.True(timing.Remaining >= TimeSpan.Zero);
-        Assert.True(timing.Allocation > TimeSpan.Zero);
+        Assert.True(timing.MinuteAllocation > TimeSpan.Zero);
+        Assert.True(timing.DisplayAllocation > TimeSpan.Zero);
+        Assert.Equal(timing.Allocation, timing.MinuteAllocation + timing.DisplayAllocation);
         Assert.True(timing.CacheMisses >= 0);
         Assert.True(timing.PagesWritten > 0);
         Assert.False(timing.BodyDuringCheckpoint);
