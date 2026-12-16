@@ -278,6 +278,102 @@ public sealed class HistoryRetentionTests : IDisposable
         return (long)command.ExecuteScalar()!;
     }
 
+    [Theory]
+    [InlineData(749, false)]
+    [InlineData(750, true)]
+    [InlineData(1500, false)]
+    public async Task LateDeleteCanYieldBeforeTheNextCollectorQueues(int elapsedMs, bool shouldYield)
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        var clock = new CollectionClock();
+        using var ledger = new ScopeLedger(PathOf(), clock);
+        using var shutdown = new CancellationTokenSource();
+        var worker = ledger.Retention.RunCheckpointsAsync(shutdown.Token);
+        ScopeBatch Sample(int n) => new("synthetic", "s", "g", Today.AddSeconds(n),
+            [new(new("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a"), n, 0)], []);
+        var old = Today.AddDays(-2).UtcTicks;
+        try
+        {
+            ledger.Accept(Sample(0));
+            Sql($"INSERT INTO scope_minutes VALUES({old},1,1,0,0,1)");
+            var writer = (SqliteConnection)typeof(ScopeLedger).GetField("connection",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+            var attempts = 0;
+            writer.CreateFunction("advance_time", () =>
+            {
+                // Simulate a long DELETE on both attempts. The retry must still finish.
+                Interlocked.Add(ref clock.Milliseconds, elapsedMs);
+                return ++attempts;
+            });
+            using var cmd = writer.CreateCommand();
+            cmd.CommandText = "CREATE TEMP TRIGGER late AFTER DELETE ON scope_minutes BEGIN SELECT advance_time(); END;";
+            cmd.ExecuteNonQuery();
+            var callbacks = 0;
+            var cleanup = Task.Factory.StartNew(() => ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc,
+                shutdown.Token, _ =>
+                {
+                    callbacks++;
+                    Volatile.Write(ref clock.Milliseconds, 5000);
+                }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            if (shouldYield)
+            {
+                await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal("committed", ledger.Accept(Sample(1)).Status);
+                Assert.Equal(1L, Sql($"SELECT upload FROM scope_minutes WHERE start_ticks={Today.UtcTicks}"));
+            }
+            var result = await cleanup.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(shouldYield ? 1 : 0, result.CollectionYields);
+            Assert.Equal(result.CollectionYields, result.AnticipatedYields);
+            Assert.Equal(shouldYield ? 2 : 1, attempts);
+            Assert.Equal(1, callbacks);
+            Assert.Equal(1, result.Days);
+            Assert.Equal(0L, Sql($"SELECT count(*) FROM scope_minutes WHERE start_ticks={old}"));
+        }
+        finally
+        {
+            shutdown.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Theory]
+    [InlineData(249, 1000, 1)]
+    [InlineData(250, 1000, 0)]
+    [InlineData(250, 1, 1)]
+    public async Task SlowActiveCollectorLeavesSmallTailToLiveCheckpointWorker(int commitMs, int threshold, int checkpoints)
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        var clock = new CollectionClock();
+        using var ledger = new ScopeLedger(PathOf(), clock);
+        Assert.Equal(threshold, WriterPragma(ledger, $"wal_autocheckpoint={threshold}"));
+        using var shutdown = new CancellationTokenSource();
+        var worker = ledger.Retention.RunCheckpointsAsync(shutdown.Token);
+        try
+        {
+            ScopeBatch Sample(int n) => new("synthetic", "s", "g", Today.AddSeconds(n),
+                [new(new("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a"), n, 0)], []);
+            ledger.Accept(Sample(0));
+            Sql($"INSERT INTO scope_minutes VALUES({Today.AddDays(-2).UtcTicks},1,1,0,0,1)");
+            var result = ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, committed: _ =>
+            {
+                clock.FirstCommitMs = commitMs;
+                Assert.Equal("committed", ledger.Accept(Sample(1)).Status);
+            });
+            Assert.Equal(checkpoints, result.CheckpointCount);
+            Assert.Equal(checkpoints == 0, result.DeferredTail);
+            Assert.Equal(1, result.Days);
+            Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"));
+            Assert.Equal(2, WriterPragma(ledger, "synchronous"));
+            Assert.Equal("duplicate", ledger.Accept(Sample(1)).Status);
+        }
+        finally
+        {
+            shutdown.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Equal(threshold, WriterPragma(ledger, "wal_autocheckpoint"));
+    }
+
     [Fact]
     public void PinnedBacklogDoesNotTriggerAnotherCheckpointForEverySmallDay()
     {
@@ -457,8 +553,13 @@ public sealed class HistoryRetentionTests : IDisposable
             {
                 var next = samples.Count + 1;
                 if (next > 2) throw new Exception("Unbounded cleanup retry");
-                samples.Add(Task.Factory.StartNew(() => ledger.Accept(Sample(next)),
-                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
+                samples.Add(Task.Factory.StartNew(() =>
+                {
+                    ScopeCollector.Commit(ledger, Sample(next), out var profile);
+                    Assert.InRange(profile.DayLockOverlap, TimeSpan.Zero, profile.Gate);
+                    Assert.InRange(profile.DayCommitOverlap, TimeSpan.Zero, profile.DayLockOverlap);
+                    Assert.Equal(next == 2, profile.DayCommitOverlap > TimeSpan.Zero);
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default));
                 return SpinWait.SpinUntil(() => (int)queued.GetValue(gate)! > 0, TimeSpan.FromSeconds(10))
                     ? 1 : throw new TimeoutException();
             });

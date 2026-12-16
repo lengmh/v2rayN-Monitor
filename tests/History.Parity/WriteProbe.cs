@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using V2rayNMonitor.Core;
 
 internal static partial class ConcurrentHistory
 {
@@ -58,6 +59,25 @@ internal static partial class ConcurrentHistory
 
     private static string Counts(List<double> times) =>
         $">=250/1000 ms {times.Count(t => t >= 250)}/{times.Count(t => t >= 1000)}";
+
+    private static string Timeline(long origin, List<Write> writes,
+        List<(long Start, long End, HistoryCleanup Result)> windows)
+    {
+        double At(long stamp) => Stopwatch.GetElapsedTime(origin, stamp).TotalSeconds;
+        var slow = writes.Where(w => w.Ms >= 250).OrderByDescending(w => w.Ms).Take(12)
+            .OrderBy(w => w.Start).Select(w =>
+            {
+                var p = w.Profile;
+                return $"+{At(w.Start):F3}s {w.Ms:F1}/{p.Gate.TotalMilliseconds:F1}/" +
+                    $"{p.DayLockOverlap.TotalMilliseconds:F1}/{p.DayCommitOverlap.TotalMilliseconds:F1}/" +
+                    $"{p.Commit.TotalMilliseconds:F1}/{p.CommitDuringCheckpoint}";
+            });
+        var detail = $"up to 12 slow writes >=250 ms [start total/gate/day-lock/day-commit/own-commit/checkpoint: {string.Join(", ", slow)}]";
+        foreach (var (start, end, r) in windows)
+            detail += $", cleanup +{At(start):F3}..+{At(end):F3}s [{DayTiming(r)}, " +
+                $"{r.CheckpointCount} checkpoints {r.CheckpointTime.TotalMilliseconds:F1} ms]";
+        return detail;
+    }
 
     private static string Spikes(List<Write> writes, Func<Write, bool> during)
     {

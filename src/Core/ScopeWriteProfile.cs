@@ -7,6 +7,10 @@ namespace V2rayNMonitor.Core;
 public sealed class ScopeWriteProfile
 {
     public TimeSpan Gate { get; internal set; }
+    // Portions of Gate overlapping the latest committed retention day.
+    // DayCommitOverlap is included in DayLockOverlap, never add them.
+    public TimeSpan DayLockOverlap { get; internal set; }
+    public TimeSpan DayCommitOverlap { get; internal set; }
     public TimeSpan Begin { get; internal set; }
     public TimeSpan Body { get; internal set; }
     public TimeSpan Commit { get; internal set; }

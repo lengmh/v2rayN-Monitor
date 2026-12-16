@@ -43,6 +43,8 @@ public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int
     [JsonIgnore] public TimeSpan WindowWait { get; init; }
     [JsonIgnore] public int SlowCommitWaits { get; init; }
     [JsonIgnore] public int CollectionYields { get; init; }
+    [JsonIgnore] public int AnticipatedYields { get; init; }
+    [JsonIgnore] public bool DeferredTail { get; init; }
     [JsonIgnore] public TimeSpan LongestYieldedLock { get; init; }
     [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
     [JsonIgnore] public int CheckpointCount { get; init; }
@@ -87,6 +89,7 @@ public sealed class HistoryRetention
             threshold = Scalar("PRAGMA wal_autocheckpoint")!.Value;
             if (threshold == 0 || gate.CheckpointWake is not null) return;
             Execute("PRAGMA wal_autocheckpoint=0");
+            gate.LiveCheckpointThreshold = threshold;
             gate.CheckpointWake = wake;
         }
         try
@@ -117,6 +120,7 @@ public sealed class HistoryRetention
             lock (gate)
             {
                 gate.CheckpointWake = null;
+                gate.LiveCheckpointThreshold = 0;
                 Execute($"PRAGMA wal_autocheckpoint={threshold}");
             }
         }
@@ -147,7 +151,8 @@ public sealed class HistoryRetention
             }
             // A live server already disabled native checkpoints. Preserve a lower
             // caller-specified threshold, and otherwise bound batches to 1000 frames.
-            var threshold = original is > 0 and < 1000 ? original : 1000;
+            var configured = gate.CheckpointWake is null ? original : gate.LiveCheckpointThreshold;
+            var threshold = configured is > 0 and < 1000 ? configured : 1000;
             long? restoreCache = null;
             try
             {
@@ -191,6 +196,8 @@ public sealed class HistoryRetention
         var slowWaits = 0;
         var alreadyWaited = false;
         var collectionYields = 0;
+        var anticipatedYields = 0;
+        var deferredTail = false;
         var longestYielded = TimeSpan.Zero;
         long lastYield = 0;
         var retried = false;
@@ -198,9 +205,13 @@ public sealed class HistoryRetention
         // through a potentially slow FULL commit as well. Roll back the
         // entire uncommitted day, then recheck the quota and oldest date
         // after YieldToCollectors. Retry only once, even on a busy writer.
-        bool YieldDay(SqliteTransaction tx, long acquired)
+        bool YieldDay(SqliteTransaction tx, long acquired, bool startedEarly)
         {
-            if (retried || gate.CheckpointWake is null || !gate.CollectorWaiting) return false;
+            if (retried || gate.CheckpointWake is null) return false;
+            // A FULL commit cannot be interrupted to admit a writer. If the
+            // DELETE used up most of a fresh interval, yield before it starts.
+            var queued = gate.CollectorWaiting;
+            if (!queued && !(startedEarly && gate.NearNextCollection)) return false;
             // A burst of back-to-back writes must not double every DELETE.
             if (collectionYields > 0 && Stopwatch.GetElapsedTime(lastYield) < LedgerGate.EarlyWindow) return false;
             tx.Rollback();
@@ -208,6 +219,11 @@ public sealed class HistoryRetention
             var held = Stopwatch.GetElapsedTime(acquired, lastYield);
             if (held > longestYielded) longestYielded = held;
             retried = true;
+            if (!queued)
+            {
+                anticipatedYields++;
+                alreadyWaited = false; // wait outside the transaction for the upcoming sample
+            }
             collectionYields++;
             return true;
         }
@@ -230,6 +246,19 @@ public sealed class HistoryRetention
                 if (WalStatus(probe) is not { } status) return;
                 if (status.Frames < pinnedThrough || status.Copied == status.Frames) pinnedThrough = 0;
                 if (status.Frames - Math.Max(status.Copied, pinnedThrough) < threshold) return;
+            }
+            else
+            {
+                // After a slow live commit leave small tails to the worker.
+                // Never waive a large or unknown backlog.
+                bool slow;
+                lock (gate) slow = gate.RecentSlowCommit;
+                if (slow && WalStatus(probe) is { } tail && tail.Frames - tail.Copied < threshold)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    deferredTail = tail.Frames > tail.Copied;
+                    return;
+                }
             }
             bool truncate;
             lock (gate)
@@ -292,6 +321,8 @@ public sealed class HistoryRetention
                         Execute("PRAGMA cache_size=-16384");
                     }
                 }
+                // If the bounded wait expired, make progress even on a stalled collector.
+                var startedEarly = !alreadyWaited || !gate.DelayMaintenance;
                 var before = watchSpills ? CacheSpills() : null;
                 using var tx = db.BeginTransaction();
                 var begun = Stopwatch.GetTimestamp();
@@ -299,7 +330,7 @@ public sealed class HistoryRetention
                 if (scopes) removed += DeleteRanges("scope_", tx, cutoff);
                 if (removed == 0) throw new InvalidOperationException("No complete history interval was removed.");
                 var ranges = Stopwatch.GetTimestamp();
-                if (YieldDay(tx, acquired)) continue;
+                if (YieldDay(tx, acquired, startedEarly)) continue;
                 if (display is not null)
                 {
                     var entities = "SELECT node_key FROM nodes" +
@@ -323,10 +354,11 @@ public sealed class HistoryRetention
                             WHERE c.revision<>d.revision)
                         """, tx);
                 cancellationToken.ThrowIfCancellationRequested();
-                if (YieldDay(tx, acquired)) continue;
+                if (YieldDay(tx, acquired, startedEarly)) continue;
                 var committing = Stopwatch.GetTimestamp();
                 tx.Commit();
                 var completed = Stopwatch.GetTimestamp();
+                gate.LastDay = (acquired, committing, completed);
                 if (before.HasValue) pressure = CacheSpills() > before;
                 var commit = Stopwatch.GetElapsedTime(committing, completed);
                 if (commit > longestCommit) longestCommit = commit;
@@ -367,6 +399,7 @@ public sealed class HistoryRetention
         {
             SlowestDay = longest, LongestDayCommit = longestCommit, WindowWait = windowWait,
             SlowCommitWaits = slowWaits, CollectionYields = collectionYields, LongestYieldedLock = longestYielded,
+            AnticipatedYields = anticipatedYields, DeferredTail = deferredTail,
             CheckpointTime = checkpointTime, CheckpointCount = checkpoints
         };
     }

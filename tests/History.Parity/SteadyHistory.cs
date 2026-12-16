@@ -27,7 +27,8 @@ internal static partial class ConcurrentHistory
         var remaining = days;
         long peakWal = 0, peakReader = 0;
         var writes = new List<Write>();
-        var windows = new List<(long Start, long End)>();
+        var windows = new List<(long Start, long End, HistoryCleanup Result)>();
+        long origin;
         string expected;
         var clock = new Stopwatch();
         await using (var server = await MonitorServer.StartAsync(root, Directory.CreateDirectory(Path.Combine(root, "web")).FullName,
@@ -42,6 +43,7 @@ internal static partial class ConcurrentHistory
             var previous = 0;
             using var stop = new CancellationTokenSource();
             var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            origin = Stopwatch.GetTimestamp();
             clock.Start();
             var writer = Task.Factory.StartNew(() =>
             {
@@ -71,24 +73,40 @@ internal static partial class ConcurrentHistory
                 if (wal.Exists) peakWal = Math.Max(peakWal, wal.Length);
                 return result;
             }
+            // Keep the same maximum request rate in both read arms, including
+            // during deletion. Schedule from the actual start, never catch up.
+            var nextRead = TimeSpan.Zero;
+            async Task ScheduledRead()
+            {
+                while (nextRead > clock.Elapsed)
+                    await Task.Delay(Math.Max(1, (int)Math.Ceiling((nextRead - clock.Elapsed).TotalMilliseconds)));
+                nextRead = clock.Elapsed + TimeSpan.FromSeconds(1);
+                await Read();
+            }
             try
             {
                 await ready.Task.WaitAsync(TimeSpan.FromSeconds(30));
-                if (load != Load.Writer) await Read();
+                if (load != Load.Writer) await ScheduledRead();
                 using var worker = binary is null || load == Load.Writer ? null :
                     Process.GetProcessById(server.RustHistory!.WorkerId ?? throw new Exception("Reader missing"));
+                async Task Poll(TimeSpan until)
+                {
+                    if (writer.IsCompleted) await writer;
+                    if (load == Load.Writer || nextRead >= until)
+                    {
+                        var delay = (until - clock.Elapsed).TotalMilliseconds;
+                        if (delay > 0) await Task.Delay((int)Math.Ceiling(Math.Min(delay, 1000)));
+                        return;
+                    }
+                    await ScheduledRead();
+                    if (worker is null) return;
+                    worker.Refresh();
+                    peakReader = Math.Max(peakReader, worker.WorkingSet64);
+                }
                 for (var step = 1; step <= 4; step++)
                 {
-                    while (clock.Elapsed.TotalSeconds < seconds * step / 4.0)
-                    {
-                        await Task.Delay(1000);
-                        if (writer.IsCompleted) await writer;
-                        if (load == Load.Writer) continue;
-                        await Read();
-                        if (worker is null) continue;
-                        worker.Refresh();
-                        peakReader = Math.Max(peakReader, worker.WorkingSet64);
-                    }
+                    var deadline = TimeSpan.FromSeconds(seconds * step / 4.0);
+                    while (clock.Elapsed < deadline) await Poll(deadline);
                     if (load != Load.Retention) continue;
                     // The session expires after twelve hours. Reopen it once
                     // at the midpoint, keeping the same live server and reader.
@@ -116,16 +134,18 @@ internal static partial class ConcurrentHistory
                     });
                     response.EnsureSuccessStatusCode();
                     var start = Stopwatch.GetTimestamp();
-                    do
+                    while (server.RetentionRunning)
                     {
-                        await Read();
-                        state = await http.GetFromJsonAsync<JsonElement>(Retention);
-                        if (state.GetProperty("error").ValueKind != JsonValueKind.Null ||
-                            Stopwatch.GetElapsedTime(start) > TimeSpan.FromMinutes(2))
-                            throw new Exception("Steady cleanup failed or timed out");
-                    } while (state.GetProperty("running").GetBoolean());
-                    windows.Add((window, Stopwatch.GetTimestamp()));
-                    await Read();
+                        if (Stopwatch.GetElapsedTime(start) > TimeSpan.FromMinutes(2))
+                            throw new Exception("Steady cleanup timed out");
+                        await Poll(clock.Elapsed + TimeSpan.FromMilliseconds(50));
+                    }
+                    var end = Stopwatch.GetTimestamp();
+                    state = await http.GetFromJsonAsync<JsonElement>(Retention);
+                    if (state.GetProperty("error").ValueKind != JsonValueKind.Null || server.LastCleanup is not { } result)
+                        throw new Exception("Steady cleanup failed");
+                    windows.Add((window, end, result));
+                    await ScheduledRead();
                     // Allow for one UTC date change since the synthetic ledger was created.
                     if (remaining < keep - 3 || remaining > keep - 2 ||
                         state.GetProperty("removedThrough").Deserialize<DateOnly>() != DateOnly.FromDateTime(today.AddDays(-remaining - 2).UtcDateTime))
@@ -165,6 +185,7 @@ internal static partial class ConcurrentHistory
             $"{Quantile(latency, 95):F2}/{peak.Ms:F2} ms, {PhaseTails(writes)}, " +
             $"slowest gate/begin/body/commit {p.Gate.TotalMilliseconds:F2}/{p.Begin.TotalMilliseconds:F2}/" +
             $"{p.Body.TotalMilliseconds:F2}/{p.Commit.TotalMilliseconds:F2} ms ({Detail(peak)}), " +
-            $"peak in cleanup {During(peak)}, {Spikes(writes, During)}{memory}, reopen and replay verified.");
+            $"peak in cleanup {During(peak)}, {Spikes(writes, During)}{memory}, " +
+            $"{Timeline(origin, writes, windows)}, reopen and replay verified.");
     }
 }

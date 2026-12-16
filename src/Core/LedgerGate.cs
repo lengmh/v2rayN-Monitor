@@ -15,11 +15,15 @@ internal sealed class LedgerGate
     internal static readonly TimeSpan EarlyWindow = TimeSpan.FromMilliseconds(250);
     private long lastCollection;
     private bool slowCommit;
+    // Under the writer monitor. Only the latest successful day can be
+    // attributed here. Do not label a whole cleanup window as lock contention.
+    internal (long Acquired, long Committing, long Completed) LastDay;
     private readonly TimeProvider clock;
     internal string? WalPath { get; }
     internal object Readers { get; } = new();
     internal object Maintenance { get; } = new();
     internal SemaphoreSlim? CheckpointWake { get; set; }
+    internal long LiveCheckpointThreshold { get; set; }
     internal long CollectionCommits { get; private set; }
 
     // Only the writer holding this monitor can signal. One outstanding wake is
@@ -86,12 +90,16 @@ internal sealed class LedgerGate
     // Called with the writer gate held and no open transaction.
     private TimeSpan? CollectionAge => CheckpointWake is not null && CollectionCommits != 0
         ? clock.GetElapsedTime(lastCollection) : null;
-    internal bool RecentCollection => CollectionAge < TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan LiveWindow = TimeSpan.FromMilliseconds(1500);
+    internal bool RecentCollection => CollectionAge < LiveWindow;
+    internal bool RecentSlowCommit => slowCommit && RecentCollection;
+    internal bool NearNextCollection => CollectionAge is { } age &&
+        age >= TimeSpan.FromSeconds(1) - EarlyWindow && age < LiveWindow;
     // A commit that itself took the entire early window is a poor signal
     // to start deleting a day immediately. Give a faster sample a chance,
     // sharing the same bounded wait even if more slow commits arrive.
     internal bool DelayMaintenance => CollectionAge is { } age &&
-        age < TimeSpan.FromMilliseconds(1500) && (slowCommit || age >= EarlyWindow);
+        age < LiveWindow && (slowCommit || age >= EarlyWindow);
 
     internal bool WaitForWindow(CancellationToken token, ref int slowWaits)
     {

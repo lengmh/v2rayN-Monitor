@@ -141,6 +141,12 @@ public sealed partial class ScopeLedger : IDisposable
         using (gate.Collect())
         {
             gateWait = Stopwatch.GetElapsedTime(waiting);
+            var day = gate.LastDay;
+            if (profile is not null && day.Completed > waiting)
+            {
+                profile.DayLockOverlap = Stopwatch.GetElapsedTime(Math.Max(waiting, day.Acquired), day.Completed);
+                profile.DayCommitOverlap = Stopwatch.GetElapsedTime(Math.Max(waiting, day.Committing), day.Completed);
+            }
             ThrowIfDisposed();
             profile?.Start(connection);
             var begin = Stopwatch.GetTimestamp();

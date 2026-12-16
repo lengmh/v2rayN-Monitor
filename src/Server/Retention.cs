@@ -21,6 +21,11 @@ public sealed partial class MonitorServer
     private string RetentionPath => Path.Combine(dataDir, "retention.json");
     private HistoryRetention Cleaner => Scopes?.Retention ?? Ledger.Retention;
     internal HistoryCleanup? LastCleanup => Volatile.Read(ref retentionState).Last;
+    // Let synthetic probes observe completion without issuing extra SQL previews.
+    internal bool RetentionRunning
+    {
+        get { lock (retentionGate) return activeCleanup != null || retentionRequested; }
+    }
 
     private void LoadRetention()
     {

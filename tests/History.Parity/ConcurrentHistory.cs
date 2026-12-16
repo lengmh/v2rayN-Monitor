@@ -55,6 +55,7 @@ internal static partial class ConcurrentHistory
             $"minute SQL {p.MinuteExecution.TotalMilliseconds:F2} ms, minute checkpoint {p.MinuteDuringCheckpoint}, " +
             $"write thread CPU/GC pause {peak.CpuMs?.ToString("F2") ?? "n/a"}/{peak.PauseMs:F2} ms, " +
             $"cache misses/written pages {p.CacheMisses}/{p.PagesWritten}, " +
+            $"gate overlap day lock/commit {p.DayLockOverlap.TotalMilliseconds:F2}/{p.DayCommitOverlap.TotalMilliseconds:F2} ms, " +
             $"checkpoint overlap body/commit {p.BodyDuringCheckpoint}/{p.CommitDuringCheckpoint}";
     }
 
@@ -282,7 +283,8 @@ internal static partial class ConcurrentHistory
             $"{d.Ranges.TotalMilliseconds:F1}/{d.Display.TotalMilliseconds:F1}/{d.Summaries.TotalMilliseconds:F1}/{d.Commit.TotalMilliseconds:F1} ms), " +
             $"max day commit {result.LongestDayCommit.TotalMilliseconds:F1} ms, " +
             $"collection window wait {result.WindowWait.TotalMilliseconds:F1} ms, " +
-            $"{result.SlowCommitWaits} waits after slow commits, {result.CollectionYields} days yielded to a queued collector, " +
+            $"{result.SlowCommitWaits} waits after slow commits, {result.CollectionYields} yielded days " +
+            $"({result.AnticipatedYields} before queuing), deferred tail {result.DeferredTail}, " +
             $"longest rolled-back lock {result.LongestYieldedLock.TotalMilliseconds:F1} ms";
     }
 
