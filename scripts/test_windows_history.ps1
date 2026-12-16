@@ -1,6 +1,10 @@
 #Requires -Version 7.4
 # Build the committed source in isolation. Never accept an existing data directory.
-param([ValidateRange(1, 20)][int]$Rounds = 1, [switch]$Extended)
+param(
+    [ValidateRange(1, 20)][int]$Rounds = 1,
+    [switch]$Extended,
+    [ValidateRange(12, 43200)][int]$SteadySeconds = $(if ($Extended) { 300 } else { 75 })
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -32,7 +36,7 @@ Write-Host $summary[0]
 
 function Save-Measurements([string]$Line) {
     Write-Host $Line
-    if ($Line -match '^(Synthetic tray ready |PASS: (synthetic Windows tray |concurrent |rust[-a-z]* cancelled a live worker |dashboard (default|rust), |crash recovery, |capacity |\d+ synthetic dates per layout, )|(inline|compact), churn=)') {
+    if ($Line -match '^(Synthetic tray ready |PASS: (synthetic Windows tray |concurrent |steady |rust[-a-z]* cancelled a live worker |dashboard (default|rust), |crash recovery, |capacity |\d+ synthetic dates per layout, )|(inline|compact), churn=)') {
         $summary.Add($Line)
     }
 }
@@ -83,6 +87,14 @@ try {
     if ((Get-FileHash tray/history/monitor-history.exe).Hash -ne (Get-FileHash $reader).Hash) {
         throw 'Packaged history reader mismatch.'
     }
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        $stage = 'reader notices'
+        python scripts/prepare_history_notices.py tray
+        if (-not (Test-Path -LiteralPath tray/history/THIRD-PARTY-NOTICES.json -PathType Leaf)) {
+            throw 'Missing reader notices.'
+        }
+        $stage = 'build'
+    }
     dotnet build tests/History.Parity -c Release --disable-build-servers
 
     $stage = 'tray'
@@ -113,6 +125,12 @@ try {
             ForEach-Object { Save-Measurements $_ }
         if ($summary.Count -ne $before + 1) { throw 'Missing one-second collection control.' }
     }
+    $stage = 'continuous history'
+    $before = $summary.Count
+    Write-Host "Checking one reader, one-second writes and three retention passes over $SteadySeconds seconds..."
+    dotnet run --no-build --project tests/History.Parity -c Release -- $reader --steady $SteadySeconds |
+        ForEach-Object { Save-Measurements $_ }
+    if ($summary.Count -ne $before + 1) { throw 'Incomplete steady history run.' }
     $stage = 'recovery and capacity'
     Write-Host "Checking crash recovery, occupied bytes and rolling retention ($replay)..."
     $before = $summary.Count

@@ -31,10 +31,15 @@ internal static class RuntimeChecks
         Check(denied.StatusCode == HttpStatusCode.Unauthorized && server.RustHistory is not { Starts: > 0 },
             "Reader started before authentication");
         client.DefaultRequestHeaders.Add("X-Monitor-Request", "1");
+        await RenewSession(server, client);
+        return client;
+    }
+
+    internal static async Task RenewSession(MonitorServer server, HttpClient client)
+    {
         var token = new Uri(server.IssueLaunchUrl()).Fragment[1..];
         using var login = await client.PostAsJsonAsync("/api/session", new { token });
         login.EnsureSuccessStatusCode();
-        return client;
     }
 
     internal static async Task Run(string root, string binary, Action<ScopeLedger, bool, DateTimeOffset> seed, DateTimeOffset start)

@@ -6,7 +6,7 @@ using V2rayNMonitor.Server;
 
 // Accelerate sample timestamps in disposable v3 databases. The real collector
 // commit, HTTP reader and retention loop share the same ledger for the entire run.
-internal static class ConcurrentHistory
+internal static partial class ConcurrentHistory
 {
     private const string Retention = "/api/retention";
     private const int RowsPerDay = 3 * 1440;

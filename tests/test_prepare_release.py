@@ -1,5 +1,6 @@
 """Source archive regressions; standard library only, no product execution."""
 import importlib.util
+import json
 import posixpath
 import subprocess
 import tempfile
@@ -37,6 +38,56 @@ class SourceArchiveTests(unittest.TestCase):
                             continue
                         target = posixpath.normpath(str(PurePosixPath(name).parent / include))
                         self.assertIn(target, names, f"{name} requires {target}")
+
+    def test_reader_source_allowlist_excludes_build_output(self):
+        project = ROOT / "rust/history"
+        modules = {p.relative_to(ROOT).as_posix() for p in (project / "src").glob("*.rs")}
+        self.assertTrue(modules <= release.READER_INPUTS)
+        for path in release.READER_INPUTS | {"web/.nvmrc", "scripts/prepare_history_notices.py"}:
+            self.assertTrue(release.allowed_source_name(path))
+        self.assertFalse(release.allowed_source_name("rust/history/target/release/monitor-history.exe"))
+        self.assertFalse(release.allowed_source_name("rust/history/src/private.rs"))
+
+    def test_reader_notices_follow_the_reader_and_its_build_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "source.zip"
+            lock = b'[[package]]\nname="monitor-history"\ndependencies=["example"]\n' \
+                   b'[[package]]\nname="example"\nversion="1"\nchecksum="synthetic"\n'
+            with zipfile.ZipFile(archive, "w") as source:
+                for name in release.READER_INPUTS:
+                    source.writestr(name, lock if name.endswith("Cargo.lock") else b"synthetic")
+            reader = root / "example.exe"
+            reader.write_bytes(b"synthetic")
+            host = root / "host.dll"
+            host.write_bytes(b"ordinary")
+            files = {"V2rayN-Monitor.dll": host}
+            release.check_history(files, archive)
+            pinned = b"\x13HistoryReaderSha256@" + release.sha256(reader).upper().encode() + b"\x00\x00"
+            host.write_bytes(pinned)
+            with self.assertRaisesRegex(ValueError, "missing the history reader"):
+                release.check_history(files, archive)
+            files[release.READER] = reader
+            with self.assertRaisesRegex(ValueError, "requires matching"):
+                release.check_history(files, archive)
+            report = root / "notice.json"
+            files[release.READER_NOTICES] = report
+            digest = release.sha256(b"example")
+            value = {"target": release.READER_TARGET, "lockSha256": release.sha256(lock),
+                     "readerSha256": release.sha256(reader), "textsBySha256": {digest: "example"},
+                     "crates": [{"name": "example", "version": "1", "sha256": "synthetic",
+                                 "license": "MIT", "files": {"LICENSE": digest}}]}
+            report.write_text(json.dumps(value))
+            host.write_bytes(b"ordinary")
+            with self.assertRaisesRegex(ValueError, "Mismatched reader and host"):
+                release.check_history(files, archive)
+            host.write_bytes(pinned)
+            release.check_history(files, archive)
+            for patch in ({"textsBySha256": {digest: "changed"}}, {"lockSha256": ""}, {"crates": []},
+                          {"readerSha256": ""}, {"target": "other"}):
+                with self.subTest(patch=patch), self.assertRaises(ValueError):
+                    report.write_text(json.dumps(value | patch))
+                    release.check_history(files, archive)
 
     def test_source_validation_requires_schemas_and_sdk_config(self):
         required = {"Directory.Build.props", "global.json", "V2rayNMonitor.sln", "src/Host/Host.csproj", "LICENSE",

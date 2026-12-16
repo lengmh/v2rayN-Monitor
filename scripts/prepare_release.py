@@ -20,11 +20,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
+READER = "history/monitor-history.exe"
+READER_NOTICES = "history/THIRD-PARTY-NOTICES.json"
+READER_TARGET = "x86_64-pc-windows-msvc"
+READER_INPUTS = {"rust/history/Cargo.toml", "rust/history/Cargo.lock", "rust/history/src/main.rs",
+                 "rust/history/src/lib.rs", "rust/history/src/aggregate.rs", "rust/history/src/calendar.rs",
+                 "rust/history/src/display.rs", "rust/history/src/summary.rs"}
 TIERS = {
     "basic": ("基础版", ()),
     "full": ("完整版", ("sing-box-statistics",)),
@@ -76,7 +83,7 @@ def allowed_source_name(name: str) -> bool:
         "web/tsconfig.json", "web/index.html", "web/playwright.config.mjs", "web/README.md",
         "web/public/icon.ico", "web/public/icon.svg", "web/public/icon-256.png",
         "tests/fixtures/README.md", "tests/fixtures/provider-synthetic.csv",
-        "tests/test_prepare_release.py",
+        "tests/test_prepare_release.py", "web/.nvmrc", "scripts/prepare_history_notices.py", *READER_INPUTS,
         "scripts/prepare_release.py", "scripts/prepare_core_component.py",
         "scripts/generate_icons.py", "scripts/smoke_demo.py",
         "docs/architecture.md", "docs/compatibility.md", "docs/QUICKSTART.md",
@@ -114,6 +121,8 @@ def read_source(path: Path) -> None:
                  "web/package.json", "web/package-lock.json", "docs/proposals/scope-ledger-v2.sql",
                  "docs/proposals/scope-ledger-v3.sql"} <= files,
                 "Incomplete rebuild source archive")
+        if files & READER_INPUTS:
+            require(READER_INPUTS <= files, "Incomplete reader rebuild source")
         require(archive.testzip() is None, "Invalid Monitor source archive")
 
 
@@ -181,6 +190,40 @@ def read_runtime(directory: Path, receipt: Path) -> tuple[dict, dict[str, Path]]
              "hostpolicy.dll", "coreclr.dll", "wwwroot/index.html"} <= files.keys(),
             "Incomplete self-contained application")
     return info, files
+
+
+def check_history(runtime: dict[str, Path], source_archive: Path) -> None:
+    extras = {name for name in runtime if name.casefold().startswith("history/")}
+    # The host build pins one uppercase file hash in an AssemblyMetadata
+    # attribute (SerString key and 64-byte value). Reject mixed output trees
+    # before packaging. The running host still performs its own verification.
+    pins = re.findall(rb"\x13HistoryReaderSha256@([0-9A-F]{64})\x00\x00",
+                      runtime["V2rayN-Monitor.dll"].read_bytes())
+    if not extras:
+        require(not pins, "Pinned host is missing the history reader")
+        return
+    require(extras == {READER, READER_NOTICES}, "Reader requires matching third-party notices")
+    require(pins == [sha256(runtime[READER]).upper().encode()], "Mismatched reader and host")
+    with zipfile.ZipFile(source_archive) as source:
+        require(READER_INPUTS <= set(source.namelist()), "Missing reader rebuild source")
+        lock = source.read("rust/history/Cargo.lock")
+    report = json.loads(runtime[READER_NOTICES].read_bytes())
+    require(report["target"] == READER_TARGET and report["readerSha256"] == sha256(runtime[READER])
+            and report["lockSha256"] == sha256(lock), "Reader notices do not match the sealed build")
+    packages = tomllib.loads(lock.decode())["package"]
+    locked = {(p["name"], p["version"]): p["checksum"] for p in packages if "checksum" in p}
+    direct = {dep.split()[0] for p in packages if p["name"] == "monitor-history" for dep in p["dependencies"]}
+    texts = report["textsBySha256"]
+    require(all(text.strip() and sha256(text.encode()) == digest for digest, text in texts.items()),
+            "Modified reader license text")
+    seen = set()
+    for crate in report["crates"]:
+        key = (crate["name"], crate["version"])
+        require(key not in seen and key in locked and crate["sha256"] == locked[key]
+                and crate["license"] and crate["files"] and set(crate["files"].values()) <= texts.keys(),
+                "Invalid dependency notice")
+        seen.add(key)
+    require(direct and direct <= {name for name, version in seen}, "Missing direct dependency notice")
 
 
 def component_catalog() -> dict[str, dict]:
@@ -251,6 +294,7 @@ def prepare(publish: Path, receipt: Path, source_archive: Path,
     require(info.get("sourceArchiveSha256") == sha256(source_archive),
             "Monitor source archive differs from the sealed build receipt")
     read_source(source_archive)
+    check_history(runtime, source_archive)
     components = {}
     for component, spec in component_catalog().items():
         metadata, files = read_component(component_directory / spec["assetName"], spec, component)

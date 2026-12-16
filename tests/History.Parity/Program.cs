@@ -10,8 +10,9 @@ using V2rayNMonitor.Core;
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args is [_, "--server-v1"]) { RuntimeChecks.BrokenReader(); return; }
 if (args is ["--crash-fixture"]) { RetentionReplay.Child(); return; }
-if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load" or "--paced" or "--resilience" or "--endurance"))
-    throw new ArgumentException("Expected --profile, --dashboard-profile, or reader and optional --bench, --soak, --load, --paced, --resilience or --endurance");
+var steady = args is [_, "--steady", _];
+if (!steady && (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load" or "--paced" or "--resilience" or "--endurance")))
+    throw new ArgumentException("Expected --profile, --dashboard-profile, or reader and optional --bench, --soak, --load, --paced, --steady <seconds>, --resilience or --endurance");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
 var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCulture);
@@ -23,6 +24,13 @@ try
         using var reader = StartReader(binary, path);
         Compare(reference, reader, query, 1);
         Finish(reader);
+    }
+    if (steady)
+    {
+        if (!int.TryParse(args[2], out var seconds) || seconds is < 12 or > 43200)
+            throw new ArgumentException("Use --steady with 12 to 43200 seconds");
+        await ConcurrentHistory.SteadyAsync(root.FullName, binary, SeedWindow, seconds);
+        return;
     }
     if (args is [_, "--resilience" or "--endurance"])
     {
