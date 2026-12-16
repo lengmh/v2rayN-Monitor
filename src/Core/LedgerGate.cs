@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using System.Diagnostics;
 
 namespace V2rayNMonitor.Core;
 
@@ -15,11 +16,14 @@ internal sealed class LedgerGate
 
     // Only the writer holding this monitor can signal. One outstanding wake is
     // sufficient even when a slow checkpoint spans multiple commits.
-    internal void Commit(SqliteTransaction transaction)
+    internal TimeSpan Commit(SqliteTransaction transaction)
     {
+        var start = Stopwatch.GetTimestamp();
         transaction.Commit();
+        var elapsed = Stopwatch.GetElapsedTime(start);
         CollectionCommits++;
         if (CheckpointWake is { CurrentCount: 0 } wake) wake.Release();
+        return elapsed;
     }
 
     internal LedgerGate(SqliteConnection writer)

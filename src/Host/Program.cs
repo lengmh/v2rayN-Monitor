@@ -182,7 +182,7 @@ internal sealed class TrayContext : ApplicationContext
         _ = confirmationDispatcher.Handle;
         var actions = demo ? null : CoreComponentActions.ForWindows(
             (prompt, token) => NativeCoreConfirmation.ShowAsync(confirmationDispatcher, prompt, token));
-        server = MonitorServer.StartAsync(dataDir, Path.Combine(AppContext.BaseDirectory, "wwwroot"), demo,
+        Task<MonitorServer> StartServer() => MonitorServer.StartAsync(dataDir, Path.Combine(AppContext.BaseDirectory, "wwwroot"), demo,
             useScopeLedger: scopeMode, useProbeLedger: probeMode, rustHistory: reader,
             inspectCoreCapabilities: demo ? null : CoreCapabilityInspector.InspectWindowsAsync,
             coreAction: actions is null ? null : actions.ExecuteAsync,
@@ -192,7 +192,17 @@ internal sealed class TrayContext : ApplicationContext
                     $"服务商账本：{prompt.DatabasePath}\n本次新备份：{prompt.BackupPath}\n\n" +
                     "本次只为服务商账本启用批次引用；旧表及旧记录逐值保留，不推断旧批次引用，旧批次仍不能撤销。\n" +
                     "升级期间服务商导入和撤销暂停；本机采集继续。不修改本机流量历史、代理核心、配置或启动项。\n" +
-                    "确认后仅执行这一次备份升级，不自动恢复旧备份。"), token)).GetAwaiter().GetResult();
+                    "确认后仅执行这一次备份升级，不自动恢复旧备份。"), token));
+        // Keep the STA responsive through a large integrity check. No collector,
+        // ready signal or linked launch until the server has actually succeeded.
+        var background = Environment.GetCommandLineArgs().Contains("--background");
+        if (scopeMode && !background)
+        {
+            var opening = Task.Run(StartServer);
+            ShowStartupProgress(opening, 1000);
+            server = opening.GetAwaiter().GetResult();
+        }
+        else server = StartServer().GetAwaiter().GetResult();
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开统计页面", null, (_, _) => Open());
         if (scopeMode && Environment.GetCommandLineArgs().Contains("--rust-history", StringComparer.OrdinalIgnoreCase))
@@ -233,7 +243,36 @@ internal sealed class TrayContext : ApplicationContext
         collectTask = demo ? Task.CompletedTask : Task.Run(CollectAsync);
         readiness?.Set();
         if (!demo && linkedExecutable is not null) Program.LaunchLinked(linkedExecutable, directory);
-        if (!Environment.GetCommandLineArgs().Contains("--background")) Open();
+        if (!background) Open();
+    }
+
+    internal static void ShowStartupProgress(Task opening, int delayMs)
+    {
+        if (opening.IsCompleted || Task.WhenAny(opening, Task.Delay(delayMs)).GetAwaiter().GetResult() == opening)
+            return;
+        using var icon = LoadTrayIcon();
+        using var dialog = new Form
+        {
+            Text = "v2rayN Monitor", StartPosition = FormStartPosition.CenterScreen,
+            FormBorderStyle = FormBorderStyle.FixedDialog, ControlBox = false,
+            AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(410, 98),
+            Padding = new Padding(18), Icon = icon
+        };
+        var status = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+        dialog.Controls.Add(status);
+        dialog.Controls.Add(new ProgressBar { Dock = DockStyle.Bottom, Height = 10, Style = ProgressBarStyle.Marquee });
+        var elapsed = Stopwatch.StartNew();
+        using var timer = new System.Windows.Forms.Timer { Interval = 100 };
+        void UpdateStatus() =>
+            status.Text = $"正在打开并检查本地账本，已等待 {(delayMs + elapsed.ElapsedMilliseconds) / 1000} 秒。";
+        UpdateStatus();
+        timer.Tick += (_, _) =>
+        {
+            if (opening.IsCompleted) dialog.Close();
+            else UpdateStatus();
+        };
+        timer.Start();
+        dialog.ShowDialog();
     }
     private static Icon LoadTrayIcon()
     {

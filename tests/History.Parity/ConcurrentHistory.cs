@@ -12,12 +12,18 @@ internal static class ConcurrentHistory
     private const int RowsPerDay = 3 * 1440;
     private readonly record struct Write(long Start, double Ms, double WaitMs, double CommitMs);
 
-    internal static async Task Run(string root, string binary, Action<string, DateTimeOffset, int, bool> seed, bool extended)
+    internal static async Task Run(string root, string binary, Action<string, DateTimeOffset, int, bool> seed, bool extended,
+        bool paced = false)
     {
         var options = RuntimeChecks.Pin(binary);
         var days = extended ? 30 : 8;
         var samples = extended ? 12 : 4;
         var web = Directory.CreateDirectory(Path.Combine(root, "web")).FullName;
+        if (paced)
+        {
+            await Exercise("default-1s", null, false, false);
+            return;
+        }
         await Exercise("default", null, false, false);
         await Exercise("rust", options, false, false);
         await Exercise("rust-compact", options, true, false);
@@ -85,7 +91,7 @@ internal static class ConcurrentHistory
                         if (i > 0) writes.Add(new(clock, elapsed, wait.TotalMilliseconds, committing.TotalMilliseconds));
                         Volatile.Write(ref submitted, i);
                         if (i == 1) ready.TrySetResult();
-                        if (stop.Token.WaitHandle.WaitOne(5)) break;
+                        if (stop.Token.WaitHandle.WaitOne(paced ? 1000 : 5)) break;
                     }
                 }
                 catch (Exception ex) { ready.TrySetException(ex); throw; }
@@ -148,7 +154,8 @@ internal static class ConcurrentHistory
             var latencies = writes.Select(w => w.Ms).ToList();
             var beforeCleanup = writes.Where(w => w.Start < cleanupStart).ToList();
             var duringCleanup = writes.Where(w => w.Start >= cleanupStart && w.Start < cleanupEnd).ToList();
-            if (extended && duringCleanup.Count == 0) throw new Exception("No writes observed in cleanup window");
+            // At tray cadence the whole cleanup may fit between two samples.
+            if (extended && !paced && duringCleanup.Count == 0) throw new Exception("No writes observed in cleanup window");
             var afterCleanup = writes.Where(w => w.Start >= cleanupEnd).ToList();
             static string Tail(List<Write> values)
             {
@@ -160,6 +167,7 @@ internal static class ConcurrentHistory
                 return $"{Quantile(values.Select(w => w.Ms).ToList(), 95):F2}/{peak.Ms:F2} ms " +
                     $"(peak gate/commit/other {peak.WaitMs:F2}/{peak.CommitMs:F2}/{Math.Max(0, other):F2} ms)";
             }
+            var completed = server.LastCleanup ?? throw new Exception("Missing cleanup measurements");
             Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, " +
                 $"server start {startup.Elapsed.TotalMilliseconds:F1} ms, first HTTP {cold.Elapsed.TotalMilliseconds:F1} ms, " +
                 $"pre-clean query p50/p95 {Quantile(reads, 50):F1}/{Quantile(reads, 95):F1} ms, " +
@@ -168,7 +176,9 @@ internal static class ConcurrentHistory
                 $"{beforeCleanup.Count} pre-clean writes p95/max {Tail(beforeCleanup)}, " +
                 $"{duringCleanup.Count} cleanup window writes p95/max {Tail(duringCleanup)}, " +
                 $"window {Stopwatch.GetElapsedTime(cleanupStart, cleanupEnd).TotalMilliseconds:F1} ms, " +
-                $"{afterCleanup.Count} post-clean writes p95/max {Tail(afterCleanup)}{memory}");
+                $"{afterCleanup.Count} post-clean writes p95/max {Tail(afterCleanup)}{memory}, " +
+                $"longest day lock {completed.LongestDayLock.TotalMilliseconds:F1} ms, " +
+                $"{completed.CheckpointCount} checkpoint passes in {completed.CheckpointTime.TotalMilliseconds:F1} ms");
 
             if (extended && process is not null)
             {

@@ -140,26 +140,28 @@ internal sealed class TrafficDisplayStore(SqliteConnection db, bool compact)
         object stored = snapshot;
         if (compact)
         {
-            using var intern = Command(transaction, """
-                INSERT INTO ui_snapshot_pool(value) VALUES($value) ON CONFLICT(value) DO NOTHING;
-                SELECT id FROM ui_snapshot_pool WHERE value=$value;
-                """, ("$value", snapshot));
-            stored = (long)intern.ExecuteScalar()!;
+            // Repeated snapshots dominate stable histories. Probe the unique
+            // index once, and insert only on a miss under the writer transaction.
+            using var lookup = Command(transaction, "SELECT id FROM ui_snapshot_pool WHERE value=$value", ("$value", snapshot));
+            if (lookup.ExecuteScalar() is long id) stored = id;
+            else
+            {
+                using var insert = Command(transaction, "INSERT INTO ui_snapshot_pool(value) VALUES($value) RETURNING id",
+                    ("$value", snapshot));
+                stored = (long)insert.ExecuteScalar()!;
+            }
         }
-        long up = 0, down = 0;
-        using (var old = Command(transaction, """
-            SELECT upload,download FROM ui_display_records
-            WHERE entity_key=$key AND kind=0 AND start_ticks=$start AND end_ticks=$end AND snapshot=$snapshot;
-            """, ("$key", key), ("$start", start), ("$end", end), ("$snapshot", stored)))
-        using (var reader = old.ExecuteReader())
-            if (reader.Read()) { up = reader.GetInt64(0); down = reader.GetInt64(1); }
+        // Avoid a second traversal of the wide composite primary key. Guard both
+        // nonnegative sums before SQLite can promote an overflowing integer to REAL.
         using var command = Command(transaction, """
             INSERT INTO ui_display_records(entity_key,kind,start_ticks,end_ticks,snapshot,upload,download)
             VALUES($key,0,$start,$end,$snapshot,$up,$down)
-            ON CONFLICT(entity_key,kind,start_ticks,end_ticks,snapshot) DO UPDATE SET upload=excluded.upload,download=excluded.download;
+            ON CONFLICT(entity_key,kind,start_ticks,end_ticks,snapshot) DO UPDATE
+            SET upload=upload+excluded.upload,download=download+excluded.download
+            WHERE upload<=9223372036854775807-excluded.upload AND download<=9223372036854775807-excluded.download;
             """, ("$key", key), ("$start", start), ("$end", end), ("$snapshot", stored),
-            ("$up", checked(up + upload)), ("$down", checked(down + download)));
-        command.ExecuteNonQuery();
+            ("$up", upload), ("$down", download));
+        if (command.ExecuteNonQuery() != 1) throw new OverflowException("Display byte sum exceeds Int64.");
     }
 
     // For short scope windows (day/week including DST), use both time bounds of the

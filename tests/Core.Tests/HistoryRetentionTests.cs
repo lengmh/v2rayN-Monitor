@@ -103,6 +103,41 @@ public sealed class HistoryRetentionTests : IDisposable
     }
 
     [Fact]
+    public void SmallDaysShareACheckpointAndRemainSeparateCommits()
+    {
+        using var ledger = new Ledger(PathOf());
+        var start = Today.UtcDateTime.Date.AddDays(-9).Ticks;
+        Sql($"""
+            INSERT INTO nodes VALUES('node','synthetic','node','Synthetic');
+            INSERT INTO minutes SELECT {start}+value*864000000000,'node',7,11,0,1
+                FROM json_each('[0,1,2,3,4,5,6,7]');
+            """);
+        var observed = 0;
+        var result = ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc,
+            committed: _ => Assert.Equal(8L - ++observed, Sql("SELECT count(*) FROM minutes")));
+        Assert.Equal(8, observed);
+        Assert.Equal(1, result.CheckpointCount);
+        Assert.True(result.LongestDayLock > TimeSpan.Zero);
+        Assert.DoesNotContain("Checkpoint", System.Text.Json.JsonSerializer.Serialize(result));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OpeningStillRejectsBrokenRowsAndForeignKeys(bool brokenCheck)
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        Sql($"""
+            PRAGMA foreign_keys=OFF;
+            PRAGMA ignore_check_constraints=ON;
+            INSERT INTO scope_minutes VALUES(0,999,{(brokenCheck ? -1 : 1)},2,0,1);
+            """);
+        var error = Assert.Throws<InvalidOperationException>(() => new ScopeLedger(PathOf()));
+        Assert.Contains(brokenCheck ? "integrity check" : "foreign key check", error.Message);
+        Assert.Equal(1L, Sql("SELECT count(*) FROM scope_minutes"));
+    }
+
+    [Fact]
     public void ConcurrentCollectionDefersCompactionButNotDeletion()
     {
         using var ledger = new Ledger(PathOf());

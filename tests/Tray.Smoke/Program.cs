@@ -20,6 +20,19 @@ internal static class TraySmoke
         Application.SetCompatibleTextRenderingDefault(false);
         try
         {
+            if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+            {
+                var opening = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                using var tick = new System.Windows.Forms.Timer { Interval = 100 };
+                tick.Tick += (_, _) =>
+                {
+                    if (Application.OpenForms.Count > 0) opening.TrySetResult();
+                };
+                tick.Start();
+                TrayContext.ShowStartupProgress(opening.Task, 0);
+                if (!opening.Task.IsCompletedSuccessfully || Application.OpenForms.Count != 0)
+                    throw new Exception("Synthetic startup progress did not respond and close");
+            }
             using (var ledger = ScopeLedger.CreateNew(Path.Combine(root.FullName, "history.db"), true, true))
             {
                 var member = new MeasurementScope("actual_member", "index_id", "test", "Synthetic", "test", "test");

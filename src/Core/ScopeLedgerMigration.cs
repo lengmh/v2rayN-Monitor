@@ -450,14 +450,18 @@ public static partial class ScopeLedgerMigration
         }
         Require(!expected.Read(), "Historical row was omitted.");
     }
-    internal static void CheckIntegrity(SqliteConnection db, SqliteTransaction? transaction)
+    internal static (TimeSpan Integrity, TimeSpan ForeignKeys) CheckIntegrity(SqliteConnection db, SqliteTransaction? transaction)
     {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         using (var command = Command(db, transaction, "PRAGMA integrity_check;"))
         using (var reader = command.ExecuteReader())
             Require(reader.Read() && reader.GetString(0) == "ok" && !reader.Read(), "History integrity check failed.");
+        var integrity = clock.Elapsed;
+        clock.Restart();
         using var foreign = Command(db, transaction, "PRAGMA foreign_key_check;");
         using var foreignReader = foreign.ExecuteReader();
         Require(!foreignReader.Read(), "History foreign key check failed.");
+        return (integrity, clock.Elapsed);
     }
     private static string CheckedPath(string path)
     {

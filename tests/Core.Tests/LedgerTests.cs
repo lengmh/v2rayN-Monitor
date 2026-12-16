@@ -75,6 +75,24 @@ public sealed class LedgerTests : IDisposable
     }
 
     [Fact]
+    public void RepeatedDisplayUpsertChecksBothSumsBeforeAdvancingTheCursor()
+    {
+        using var ledger = new Ledger(Database, includeDisplayMetadata: true);
+        ledger.Accept(Sample(0, 0, 0, name: "Synthetic 1x"));
+        ledger.Accept(Sample(1, 1, 1, name: "Synthetic 1x"));
+        RunSql("UPDATE ui_display_records SET download=9223372036854775807;");
+        Assert.Throws<OverflowException>(() => ledger.Accept(Sample(2, 2, 2, name: "Synthetic 1x")));
+        RunSql("UPDATE ui_display_records SET download=1,upload=9223372036854775807;");
+        Assert.Throws<OverflowException>(() => ledger.Accept(Sample(2, 2, 2, name: "Synthetic 1x")));
+        RunSql("UPDATE ui_display_records SET upload=1;");
+        ledger.Accept(Sample(2, 2, 2, name: "Synthetic 1x"));
+        var result = ledger.Query(All());
+        Assert.Equal("2", result.Upload);
+        Assert.Equal("2", result.Download);
+        Assert.Equal("4", result.Display!.EstimateCoveredBytes);
+    }
+
+    [Fact]
     public void DisplayEvidenceAndCoreCountersRollbackTogetherAndRecoveryStaysUnestimated()
     {
         using var ledger = new Ledger(Database, includeDisplayMetadata: true);

@@ -20,6 +20,7 @@ public sealed partial class MonitorServer
     private string? retentionError;
     private string RetentionPath => Path.Combine(dataDir, "retention.json");
     private HistoryRetention Cleaner => Scopes?.Retention ?? Ledger.Retention;
+    internal HistoryCleanup? LastCleanup => Volatile.Read(ref retentionState).Last;
 
     private void LoadRetention()
     {

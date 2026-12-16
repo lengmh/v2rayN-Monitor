@@ -10,8 +10,8 @@ using V2rayNMonitor.Core;
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args is [_, "--server-v1"]) { RuntimeChecks.BrokenReader(); return; }
 if (args is ["--crash-fixture"]) { RetentionReplay.Child(); return; }
-if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load" or "--resilience" or "--endurance"))
-    throw new ArgumentException("Expected --profile, --dashboard-profile, or reader and optional --bench, --soak, --load, --resilience or --endurance");
+if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load" or "--paced" or "--resilience" or "--endurance"))
+    throw new ArgumentException("Expected --profile, --dashboard-profile, or reader and optional --bench, --soak, --load, --paced, --resilience or --endurance");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
 var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCulture);
@@ -32,9 +32,9 @@ try
         WriteReplay.Run(root.FullName, full, CompareReopened);
         return;
     }
-    if (args is [_, "--load"])
+    if (args is [_, "--load" or "--paced"])
     {
-        await ConcurrentHistory.Run(root.FullName, binary, SeedWindow, extended: true);
+        await ConcurrentHistory.Run(root.FullName, binary, SeedWindow, extended: true, paced: args[1] == "--paced");
         return;
     }
     if (args is ["--dashboard-profile"] or [_, "--dashboard-profile"])

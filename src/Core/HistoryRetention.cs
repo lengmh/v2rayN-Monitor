@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using System.Text.Json.Serialization;
 
@@ -27,7 +28,13 @@ public sealed record HistoryPolicy([property: JsonRequired] bool Enabled = false
 
 public sealed record HistoryUsage(long UsedBytes, long FreeBytes, bool Incremental, bool OverLimit);
 public sealed record HistoryPreview(HistoryUsage Usage, DateOnly Today, DateOnly? OldestDay, DateOnly? KeepFrom, bool WouldDelete);
-public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int Days, DateOnly? RemovedThrough);
+public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int Days, DateOnly? RemovedThrough)
+{
+    // Local diagnostics only. Neither persisted in retention.json nor sent over HTTP.
+    [JsonIgnore] public TimeSpan LongestDayLock { get; init; }
+    [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
+    [JsonIgnore] public int CheckpointCount { get; init; }
+}
 
 // Only the ledger that owns this connection can construct a cleaner. All writes
 // use its normal single-writer gate. No provider paths or external databases.
@@ -85,11 +92,7 @@ public sealed class HistoryRetention
                 lock (gate.Maintenance)
                 {
                     stop.ThrowIfCancellationRequested();
-                    using (var status = probe.ExecuteReader())
-                    {
-                        if (!status.Read() || status.GetInt64(0) != 0 ||
-                            status.GetInt64(1) - status.GetInt64(2) < threshold) continue;
-                    }
+                    if (!CheckpointDue(probe, threshold)) continue;
                     Checkpoint(wal, stop);
                 }
             }
@@ -130,7 +133,10 @@ public sealed class HistoryRetention
                     Execute("PRAGMA wal_autocheckpoint=0");
                 }
             }
-            try { return Clean(policy, plan, zone, cancellationToken, committed, wal); }
+            // A live server already disabled native checkpoints. Preserve a lower
+            // caller-specified threshold, and otherwise bound batches to 1000 frames.
+            var threshold = original is > 0 and < 1000 ? original : 1000;
+            try { return Clean(policy, plan, zone, cancellationToken, committed, wal, threshold); }
             finally
             {
                 if (wal is not null)
@@ -139,9 +145,30 @@ public sealed class HistoryRetention
         }
     }
 
-    private HistoryCleanup Clean(HistoryPolicy policy, HistoryPreview plan, TimeZoneInfo zone,
-        CancellationToken cancellationToken, Action<DateOnly>? committed, SqliteConnection? wal)
+    private static bool CheckpointDue(SqliteCommand probe, long threshold)
     {
+        using var status = probe.ExecuteReader();
+        return status.Read() && status.GetInt64(0) == 0 && status.GetInt64(1) - status.GetInt64(2) >= threshold;
+    }
+
+    private HistoryCleanup Clean(HistoryPolicy policy, HistoryPreview plan, TimeZoneInfo zone,
+        CancellationToken cancellationToken, Action<DateOnly>? committed, SqliteConnection? wal, long threshold)
+    {
+        var longest = TimeSpan.Zero;
+        var checkpointTime = TimeSpan.Zero;
+        var checkpoints = 0;
+        using var probe = wal?.CreateCommand();
+        if (probe is not null) probe.CommandText = "PRAGMA main.wal_checkpoint(NOOP)";
+        // Each day is still committed synchronously. Avoid a second disk flush
+        // for every small deletion or 128-page vacuum. Always drain once at the end.
+        void Flush(bool last = false, bool truncate = false)
+        {
+            if (probe is null || !last && !CheckpointDue(probe, threshold)) return;
+            var started = Stopwatch.GetTimestamp();
+            Checkpoint(wal, cancellationToken, finish: truncate);
+            checkpointTime += Stopwatch.GetElapsedTime(started);
+            checkpoints++;
+        }
         var usage = plan.Usage;
         DateOnly? through = null;
         var days = 0;
@@ -158,6 +185,7 @@ public sealed class HistoryRetention
             lock (gate)
             {
                 gate.YieldToCollectors(cancellationToken);
+                var acquired = Stopwatch.GetTimestamp();
                 usage = Usage(policy);
                 if (!usage.OverLimit && plan.KeepFrom is null) break;
                 if (Oldest(zone) is not { } day || day >= plan.Today ||
@@ -192,9 +220,11 @@ public sealed class HistoryRetention
                 tx.Commit();
                 through = day;
                 days++;
+                var held = Stopwatch.GetElapsedTime(acquired);
+                if (held > longest) longest = held;
             }
             committed?.Invoke(through.Value);
-            Checkpoint(wal, cancellationToken);
+            Flush();
         }
 
         // The quota already excludes free pages. Once collection overlaps
@@ -214,16 +244,17 @@ public sealed class HistoryRetention
                 if (usage.FreeBytes >= before) break;
                 reclaimed = true;
             }
-            Checkpoint(wal, cancellationToken);
+            Flush();
         }
         if (days > 0 || reclaimed)
         {
             bool quiet;
             lock (gate) quiet = gate.CollectionCommits == initialCommits;
             // Do not compete with a live collector for TRUNCATE's writer lock.
-            Checkpoint(wal, cancellationToken, finish: quiet);
+            Flush(last: true, truncate: quiet);
         }
-        return new(plan.Usage, usage, days, through);
+        return new(plan.Usage, usage, days, through)
+            { LongestDayLock = longest, CheckpointTime = checkpointTime, CheckpointCount = checkpoints };
     }
 
     // PASSIVE copies available WAL pages without taking the writer lock. A reader

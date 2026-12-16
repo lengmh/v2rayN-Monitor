@@ -19,6 +19,7 @@ public sealed partial class ScopeLedger : IDisposable
     private readonly HistoricalSummaries? historySummaries;
     public bool SupportsDisplayMetadata => display is not null;
     public bool SupportsHistorySummaries { get; }
+    public (TimeSpan Integrity, TimeSpan ForeignKeys) StartupChecks { get; }
     // Preserve the first-page cache builder and its decoded month on the writer side.
     public bool UsesSummaryBuilder(ScopeQuery query) => SupportsHistorySummaries &&
         query is { Page: 0, ScopeId: null, ScopeName: null, ScopeIds: null } && HistoricalSummaries.Eligible(query);
@@ -48,7 +49,7 @@ public sealed partial class ScopeLedger : IDisposable
             if (version is not (2 or 3))
                 throw new InvalidOperationException("An explicitly initialized v2 or v3 history ledger is required.");
             SupportsProbes = version == 3;
-            ValidateSchema(connection, null, version);
+            StartupChecks = ValidateSchema(connection, null, version);
             display = TrafficDisplayStore.Open(connection);
             Execute(null, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
             gate = new(connection);
@@ -248,9 +249,7 @@ public sealed partial class ScopeLedger : IDisposable
                 UPDATE scope_gaps SET end_ticks=MAX(end_ticks,$at),is_open=0
                 WHERE scope_id IS NULL AND origin='collector' AND is_open=1;
                 """, ("$at", at));
-            var committing = Stopwatch.GetTimestamp();
-            gate.Commit(transaction);
-            commitTime = Stopwatch.GetElapsedTime(committing);
+            commitTime = gate.Commit(transaction);
             return new("committed", statuses);
         }
     }
@@ -888,7 +887,7 @@ public sealed partial class ScopeLedger : IDisposable
             throw new ArgumentException("Select exactly one supported measurement basis.", nameof(basis));
     }
 
-    internal static void ValidateSchema(SqliteConnection db, SqliteTransaction? transaction, long version)
+    internal static (TimeSpan Integrity, TimeSpan ForeignKeys) ValidateSchema(SqliteConnection db, SqliteTransaction? transaction, long version)
     {
         if (version is not (2 or 3)) throw new InvalidOperationException("Unsupported history version.");
         var schema = SchemaSql;
@@ -908,7 +907,7 @@ public sealed partial class ScopeLedger : IDisposable
             if (actual is null || NormalizeSql(actual) != NormalizeSql(match.Value))
                 throw new InvalidOperationException("Unsupported history schema for its declared version.");
         }
-        ScopeLedgerMigration.CheckIntegrity(db, transaction);
+        return ScopeLedgerMigration.CheckIntegrity(db, transaction);
     }
 
     private static string NormalizeSql(string sql) => Regex.Replace(sql.Trim().TrimEnd(';'), @"\s+", " ")
