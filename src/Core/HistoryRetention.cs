@@ -46,6 +46,7 @@ public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int
     [JsonIgnore] public int AnticipatedYields { get; init; }
     [JsonIgnore] public bool DeferredTail { get; init; }
     [JsonIgnore] public TimeSpan LongestYieldedLock { get; init; }
+    [JsonIgnore] public TimeSpan LongestCheckpoint { get; init; }
     [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
     [JsonIgnore] public int CheckpointCount { get; init; }
 }
@@ -101,14 +102,29 @@ public sealed class HistoryRetention
             probe.CommandText = "PRAGMA journal_mode;";
             probe.ExecuteNonQuery();
             probe.CommandText = "PRAGMA main.wal_checkpoint(NOOP)";
+            long? pinnedAt = null;
             while (true)
             {
                 await wake.WaitAsync(stop).ConfigureAwait(false);
+                // A pinned snapshot can leave us over threshold for hundreds
+                // of commits. Coalesce only the next burst, without either
+                // lock. A single late wake must still retry after the delay.
+                if (pinnedAt is long previous)
+                {
+                    pinnedAt = null;
+                    var remaining = LedgerGate.EarlyWindow - gate.Clock.GetElapsedTime(previous);
+                    if (remaining > TimeSpan.Zero)
+                    {
+                        await Task.Delay(remaining, gate.Clock, stop).ConfigureAwait(false);
+                        wake.Wait(0); // include all commits before the new probe
+                    }
+                }
                 lock (gate.Maintenance)
                 {
                     stop.ThrowIfCancellationRequested();
                     if (WalStatus(probe) is not { } status || status.Frames - status.Copied < threshold) continue;
-                    Checkpoint(wal, stop);
+                    lock (gate) gate.YieldToCollectors(stop);
+                    if (Checkpoint(wal, stop) > 0) pinnedAt = gate.Clock.GetTimestamp();
                 }
             }
         }
@@ -229,6 +245,7 @@ public sealed class HistoryRetention
         }
 
         var checkpointTime = TimeSpan.Zero;
+        var longestCheckpoint = TimeSpan.Zero;
         var checkpoints = 0;
         using var probe = wal?.CreateCommand();
         if (probe is not null) probe.CommandText = "PRAGMA main.wal_checkpoint(NOOP)";
@@ -249,10 +266,12 @@ public sealed class HistoryRetention
             }
             else
             {
-                // After a slow live commit leave small tails to the worker.
-                // Never waive a large or unknown backlog.
+                // A slow backfill can compete with a collection even when
+                // that collection's own COMMIT is fast. For live collectors
+                // only, leave small tails to the regular threshold worker.
                 bool slow;
-                lock (gate) slow = gate.RecentSlowCommit;
+                lock (gate) slow = gate.RecentSlowCommit ||
+                    longestCheckpoint >= LedgerGate.EarlyWindow && gate.RecentCollection;
                 if (slow && WalStatus(probe) is { } tail && tail.Frames - tail.Copied < threshold)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -272,7 +291,9 @@ public sealed class HistoryRetention
             }
             var started = Stopwatch.GetTimestamp();
             pinnedThrough = Checkpoint(wal, cancellationToken, finish: truncate);
-            checkpointTime += Stopwatch.GetElapsedTime(started);
+            var elapsed = Stopwatch.GetElapsedTime(started);
+            checkpointTime += elapsed;
+            if (elapsed > longestCheckpoint) longestCheckpoint = elapsed;
             checkpoints++;
         }
         var usage = plan.Usage;
@@ -400,7 +421,7 @@ public sealed class HistoryRetention
             SlowestDay = longest, LongestDayCommit = longestCommit, WindowWait = windowWait,
             SlowCommitWaits = slowWaits, CollectionYields = collectionYields, LongestYieldedLock = longestYielded,
             AnticipatedYields = anticipatedYields, DeferredTail = deferredTail,
-            CheckpointTime = checkpointTime, CheckpointCount = checkpoints
+            LongestCheckpoint = longestCheckpoint, CheckpointTime = checkpointTime, CheckpointCount = checkpoints
         };
     }
 
@@ -418,9 +439,9 @@ public sealed class HistoryRetention
         {
             token.ThrowIfCancellationRequested();
             (long Frames, long Copied)? status;
-            Interlocked.Increment(ref gate.CheckpointEpoch);
+            gate.BeginCheckpoint();
             try { status = WalStatus(command); }
-            finally { Interlocked.Increment(ref gate.CheckpointEpoch); }
+            finally { gate.EndCheckpoint(); }
             if (status is null) return 0;
             var (frames, copied) = status.Value;
             if (!finish) return copied < frames ? frames : 0;
@@ -428,9 +449,9 @@ public sealed class HistoryRetention
             {
                 // No pending backfill. Skip truncation if another reader or writer is active.
                 command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
-                Interlocked.Increment(ref gate.CheckpointEpoch);
+                gate.BeginCheckpoint();
                 try { command.ExecuteNonQuery(); }
-                finally { Interlocked.Increment(ref gate.CheckpointEpoch); }
+                finally { gate.EndCheckpoint(); }
                 return 0;
             }
             target ??= frames;

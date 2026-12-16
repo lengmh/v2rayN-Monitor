@@ -269,11 +269,13 @@ public sealed class HistoryRetentionTests : IDisposable
         }
     }
 
+    private static SqliteConnection WriterConnection(object ledger) =>
+        (SqliteConnection)ledger.GetType().GetField("connection",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+
     private static long WriterPragma(object ledger, string pragma)
     {
-        var writer = (SqliteConnection)ledger.GetType().GetField("connection",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
-        using var command = writer.CreateCommand();
+        using var command = WriterConnection(ledger).CreateCommand();
         command.CommandText = "PRAGMA " + pragma;
         return (long)command.ExecuteScalar()!;
     }
@@ -683,6 +685,85 @@ public sealed class HistoryRetentionTests : IDisposable
         Assert.Equal(before, Sql("SELECT count(*) FROM minutes"));
     }
 
+    private static async Task<long> Outstanding(object ledger, CancellationToken deadline)
+    {
+        using var command = WriterConnection(ledger).CreateCommand();
+        command.CommandText = "PRAGMA wal_checkpoint(NOOP)";
+        while (true)
+        {
+            // A busy probe has no valid counters. Never treat -1/-1 as caught up.
+            await Task.Delay(10, deadline);
+            using var row = command.ExecuteReader();
+            Assert.True(row.Read());
+            if (row.GetInt64(0) == 0 && row.GetInt64(1) >= 0 && row.GetInt64(2) >= 0)
+                return row.GetInt64(1) - row.GetInt64(2);
+        }
+    }
+
+    private sealed class RetryClock : TimeProvider
+    {
+        public readonly TaskCompletionSource<Action> Pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override long GetTimestamp() => 0;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(TimeSpan.FromMilliseconds(250), dueTime);
+            Pending.SetResult(() => callback(state));
+            return new Timer(_ => { });
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PinnedRetryCoalescesWritesAndDoesNotNeedAnotherCommit(bool cancel)
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        var clock = new RetryClock();
+        using var ledger = new ScopeLedger(PathOf(), clock);
+        Assert.Equal(0, WriterPragma(ledger, "wal_checkpoint(TRUNCATE)"));
+        Assert.Equal(1, WriterPragma(ledger, "wal_autocheckpoint=1"));
+        using var stop = new CancellationTokenSource();
+        var worker = ledger.Retention.RunCheckpointsAsync(stop.Token);
+        using var reader = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = PathOf(), Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        reader.Open();
+        using var pin = reader.BeginTransaction(deferred: true);
+        using var query = reader.CreateCommand();
+        query.Transaction = pin;
+        query.CommandText = "SELECT count(*) FROM nodes";
+        query.ExecuteScalar();
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            for (var n = 0; !clock.Pending.Task.IsCompleted; n++)
+            {
+                ledger.RecordGap(Today.AddSeconds(n), "offline", false);
+                await Task.Delay(10, deadline.Token);
+            }
+            var retry = await clock.Pending.Task;
+            // While the retry is suspended, both collection and maintenance
+            // can proceed. Release the reader before allowing the retry.
+            if (cancel) ledger.RecordGap(Today.AddHours(1), "offline", false);
+            Assert.Equal(0, ledger.Retention.Run(new(), Today, TimeZoneInfo.Utc).Days);
+            Assert.True(await Outstanding(ledger, deadline.Token) > 0);
+            pin.Commit();
+            if (!cancel)
+            {
+                retry();
+                while (await Outstanding(ledger, deadline.Token) != 0) deadline.Token.ThrowIfCancellationRequested();
+            }
+            Assert.False(worker.IsCompleted);
+        }
+        finally
+        {
+            stop.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Equal(1, WriterPragma(ledger, "wal_autocheckpoint"));
+        Assert.Equal(2, WriterPragma(ledger, "synchronous"));
+        Assert.Equal("ok", Sql("PRAGMA integrity_check"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -690,28 +771,7 @@ public sealed class HistoryRetentionTests : IDisposable
     {
         using IDisposable ledger = scopes ? ScopeLedger.CreateNew(PathOf(), true, true) : new Ledger(PathOf());
         var cleaner = ledger is ScopeLedger multi ? multi.Retention : ((Ledger)ledger).Retention;
-        var writer = (SqliteConnection)ledger.GetType().GetField("connection",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
-        using var command = writer.CreateCommand();
-        long Pragma(string sql)
-        {
-            command.CommandText = "PRAGMA " + sql;
-            return (long)command.ExecuteScalar()!;
-        }
-        async Task<long> Outstanding()
-        {
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (true)
-            {
-                // A busy probe has no valid counters. Never treat -1/-1 as caught up.
-                await Task.Delay(10, deadline.Token);
-                command.CommandText = "PRAGMA wal_checkpoint(NOOP)";
-                using var row = command.ExecuteReader();
-                Assert.True(row.Read());
-                if (row.GetInt64(0) == 0 && row.GetInt64(1) >= 0)
-                    return row.GetInt64(1) - row.GetInt64(2);
-            }
-        }
+        long Pragma(string sql) => WriterPragma(ledger, sql);
         void Gap(int second)
         {
             if (ledger is ScopeLedger scope) scope.RecordGap(Today.AddSeconds(second), "offline", false);
@@ -720,6 +780,7 @@ public sealed class HistoryRetentionTests : IDisposable
         Assert.Equal(0L, Pragma("wal_checkpoint(TRUNCATE)"));
         Assert.Equal(1L, Pragma("wal_autocheckpoint=1"));
         using var stop = new CancellationTokenSource();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var worker = cleaner.RunCheckpointsAsync(stop.Token);
         try
         {
@@ -735,11 +796,10 @@ public sealed class HistoryRetentionTests : IDisposable
                 query.ExecuteScalar();
                 Gap(0);
                 Gap(1);
-                Assert.True(await Outstanding() > 0);
+                Assert.True(await Outstanding(ledger, deadline.Token) > 0);
             }
             Gap(2);
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            while (await Outstanding() != 0) deadline.Token.ThrowIfCancellationRequested();
+            while (await Outstanding(ledger, deadline.Token) != 0) deadline.Token.ThrowIfCancellationRequested();
             Assert.False(worker.IsCompleted);
         }
         finally

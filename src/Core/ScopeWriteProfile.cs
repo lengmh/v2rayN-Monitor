@@ -24,6 +24,8 @@ public sealed class ScopeWriteProfile
     public int MinuteSlices { get; internal set; }
     public TimeSpan MinuteExecution { get; internal set; }
     public bool MinuteDuringCheckpoint { get; internal set; }
+    public TimeSpan MinuteCheckpointOverlap { get; internal set; }
+    public TimeSpan CommitCheckpointOverlap { get; private set; }
     public TimeSpan MinuteAllocation => Allocation - DisplayAllocation;
     public TimeSpan Remaining => Body - Directory - Registration - CursorLoad - DisplayCursor - Allocation;
     public bool BodyDuringCheckpoint { get; private set; }
@@ -37,7 +39,8 @@ public sealed class ScopeWriteProfile
         raw.sqlite3_db_status(db.Handle, kind, out var value, out _, 0) == raw.SQLITE_OK && value >= 0 ? value : null;
 
     private int? initialMisses, initialWrites;
-    internal int EndEpoch { get; set; }
+    internal LedgerGate.CheckpointMark CommitStart { get; set; }
+    internal LedgerGate.CheckpointMark CommitEnd { get; set; }
 
     internal void Start(SqliteConnection db)
     {
@@ -45,10 +48,11 @@ public sealed class ScopeWriteProfile
         initialWrites = Counter(db, raw.SQLITE_DBSTATUS_CACHE_WRITE);
     }
 
-    internal void Finish(SqliteConnection db, int begin, int commit)
+    internal void Finish(SqliteConnection db, LedgerGate.CheckpointMark begin)
     {
-        BodyDuringCheckpoint = (begin & 1) != 0 || begin != commit;
-        CommitDuringCheckpoint = (commit & 1) != 0 || commit != EndEpoch;
+        BodyDuringCheckpoint = begin.Overlaps(CommitStart);
+        CommitDuringCheckpoint = CommitStart.Overlaps(CommitEnd);
+        CommitCheckpointOverlap = CommitStart.Overlap(CommitEnd);
         CacheMisses = Counter(db, raw.SQLITE_DBSTATUS_CACHE_MISS) - initialMisses;
         PagesWritten = Counter(db, raw.SQLITE_DBSTATUS_CACHE_WRITE) - initialWrites;
         if (CacheMisses < 0) CacheMisses = null;

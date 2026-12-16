@@ -70,9 +70,10 @@ internal static partial class ConcurrentHistory
                 var p = w.Profile;
                 return $"+{At(w.Start):F3}s {w.Ms:F1}/{p.Gate.TotalMilliseconds:F1}/" +
                     $"{p.DayLockOverlap.TotalMilliseconds:F1}/{p.DayCommitOverlap.TotalMilliseconds:F1}/" +
-                    $"{p.Commit.TotalMilliseconds:F1}/{p.CommitDuringCheckpoint}";
+                    $"{p.Commit.TotalMilliseconds:F1}/{p.MinuteExecution.TotalMilliseconds:F1}/" +
+                    $"{p.MinuteCheckpointOverlap.TotalMilliseconds:F1}/{p.CommitCheckpointOverlap.TotalMilliseconds:F1}";
             });
-        var detail = $"up to 12 slow writes >=250 ms [start total/gate/day-lock/day-commit/own-commit/checkpoint: {string.Join(", ", slow)}]";
+        var detail = $"up to 12 slow writes >=250 ms [start total/gate/day-lock/day-commit/own-commit/minute-SQL/SQL-overlap/commit-overlap: {string.Join(", ", slow)}]";
         foreach (var (start, end, r) in windows)
             detail += $", cleanup +{At(start):F3}..+{At(end):F3}s [{DayTiming(r)}, " +
                 $"{r.CheckpointCount} checkpoints {r.CheckpointTime.TotalMilliseconds:F1} ms]";

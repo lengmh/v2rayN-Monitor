@@ -40,6 +40,11 @@ internal static partial class ConcurrentHistory
         // The two fixture counters advance exactly one second per sample.
         if (profile.MinuteSlices != (i == 0 ? 0 : 2) || profile.MinutePrepares != (i == 1 ? 1 : 0))
             throw new Exception("Unexpected minute writes or repeated statement preparation");
+        if (profile.MinuteCheckpointOverlap < TimeSpan.Zero || profile.MinuteCheckpointOverlap > profile.MinuteExecution ||
+            profile.CommitCheckpointOverlap < TimeSpan.Zero || profile.CommitCheckpointOverlap > profile.Commit ||
+            !profile.MinuteDuringCheckpoint && profile.MinuteCheckpointOverlap > TimeSpan.Zero ||
+            !profile.CommitDuringCheckpoint && profile.CommitCheckpointOverlap > TimeSpan.Zero)
+            throw new Exception("Invalid checkpoint overlap");
         if (profile.Remaining < TimeSpan.Zero || profile.MinuteExecution > profile.MinuteAllocation)
             throw new Exception("Overlapping transaction timings");
         return new(start, elapsed.TotalMilliseconds, profile, used?.TotalMilliseconds, paused.TotalMilliseconds);
@@ -56,7 +61,8 @@ internal static partial class ConcurrentHistory
             $"write thread CPU/GC pause {peak.CpuMs?.ToString("F2") ?? "n/a"}/{peak.PauseMs:F2} ms, " +
             $"cache misses/written pages {p.CacheMisses}/{p.PagesWritten}, " +
             $"gate overlap day lock/commit {p.DayLockOverlap.TotalMilliseconds:F2}/{p.DayCommitOverlap.TotalMilliseconds:F2} ms, " +
-            $"checkpoint overlap body/commit {p.BodyDuringCheckpoint}/{p.CommitDuringCheckpoint}";
+            $"checkpoint overlap body/commit {p.BodyDuringCheckpoint}/{p.CommitDuringCheckpoint}, " +
+            $"overlap minute SQL/commit {p.MinuteCheckpointOverlap.TotalMilliseconds:F2}/{p.CommitCheckpointOverlap.TotalMilliseconds:F2} ms";
     }
 
     internal static async Task Run(string root, string binary, Action<string, DateTimeOffset, int, bool> seed, bool extended,
@@ -285,7 +291,8 @@ internal static partial class ConcurrentHistory
             $"collection window wait {result.WindowWait.TotalMilliseconds:F1} ms, " +
             $"{result.SlowCommitWaits} waits after slow commits, {result.CollectionYields} yielded days " +
             $"({result.AnticipatedYields} before queuing), deferred tail {result.DeferredTail}, " +
-            $"longest rolled-back lock {result.LongestYieldedLock.TotalMilliseconds:F1} ms";
+            $"longest rolled-back lock {result.LongestYieldedLock.TotalMilliseconds:F1} ms, " +
+            $"longest checkpoint pass {result.LongestCheckpoint.TotalMilliseconds:F1} ms";
     }
 
     private static ScopeBatch Batch(DateTimeOffset day, int n)

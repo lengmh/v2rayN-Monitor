@@ -1637,6 +1637,8 @@ public sealed class LedgerTests : IDisposable
         Assert.InRange(timing.MinuteExecution, TimeSpan.Zero, timing.MinuteAllocation);
         Assert.Equal(1, timing.MinuteSlices);
         Assert.False(timing.MinuteDuringCheckpoint);
+        Assert.Equal(TimeSpan.Zero, timing.MinuteCheckpointOverlap);
+        Assert.Equal(TimeSpan.Zero, timing.CommitCheckpointOverlap);
         Assert.Equal(timing.Allocation, timing.MinuteAllocation + timing.DisplayAllocation);
         Assert.True(timing.CacheMisses >= 0);
         Assert.True(timing.PagesWritten > 0);

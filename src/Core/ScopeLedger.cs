@@ -153,7 +153,7 @@ public sealed partial class ScopeLedger : IDisposable
             using var transaction = connection.BeginTransaction();
             var body = Stopwatch.GetTimestamp();
             beginTime = Stopwatch.GetElapsedTime(begin, body);
-            var startEpoch = profile is null ? 0 : gate.ReadEpoch();
+            var bodyStart = profile is null ? default : gate.Mark();
             // The unique identity index covers all four columns. Read only this
             // instance, once, in the same snapshot used for replay detection.
             var omitted = new List<long>();
@@ -284,10 +284,9 @@ public sealed partial class ScopeLedger : IDisposable
                 UPDATE scope_gaps SET end_ticks=MAX(end_ticks,$at),is_open=0
                 WHERE scope_id IS NULL AND origin='collector' AND is_open=1;
                 """, ("$at", at));
-            var commitEpoch = profile is null ? 0 : gate.ReadEpoch();
             bodyTime = Stopwatch.GetElapsedTime(body);
             commitTime = gate.Commit(transaction, profile);
-            profile?.Finish(connection, startEpoch, commitEpoch);
+            profile?.Finish(connection, bodyStart);
             return new("committed", statuses);
         }
     }
@@ -886,14 +885,15 @@ public sealed partial class ScopeLedger : IDisposable
             update.Parameters["$up"].Value = upload;
             update.Parameters["$down"].Value = download;
             update.Parameters["$approximate"].Value = approximate ? 1 : 0;
-            var epoch = profile is null ? 0 : gate.ReadEpoch();
-            var start = profile is null ? 0 : Stopwatch.GetTimestamp();
+            var start = profile is null ? default : gate.Mark();
             if (update.ExecuteNonQuery() != 1) throw new OverflowException("Minute byte sum exceeds Int64.");
             if (profile is not null)
             {
-                profile.MinuteExecution += Stopwatch.GetElapsedTime(start);
+                var end = gate.Mark();
+                profile.MinuteExecution += Stopwatch.GetElapsedTime(start.At, end.At);
                 profile.MinuteSlices++;
-                profile.MinuteDuringCheckpoint |= (epoch & 1) != 0 || gate.ReadEpoch() != epoch;
+                profile.MinuteDuringCheckpoint |= start.Overlaps(end);
+                profile.MinuteCheckpointOverlap += start.Overlap(end);
             }
         }
         catch

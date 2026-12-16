@@ -8,17 +8,53 @@ namespace V2rayNMonitor.Core;
 internal sealed class LedgerGate
 {
     private int waiting;
-    // Checkpoints are serialized by Maintenance. Even epochs are idle, odd
-    // epochs span exactly one SQLite checkpoint call (excluding retry sleeps).
-    internal int CheckpointEpoch;
-    internal int ReadEpoch() => Volatile.Read(ref CheckpointEpoch);
+    // The timing lock protects only counter snapshots. It is never held
+    // across SQLite calls. Normal writers do not sample the clock.
+    private readonly Lock checkpointClock = new();
+    private int checkpointEpoch;
+    private long checkpointStarted, checkpointTicks;
+
+    internal void BeginCheckpoint()
+    {
+        lock (checkpointClock)
+        {
+            checkpointStarted = Stopwatch.GetTimestamp();
+            checkpointEpoch++;
+        }
+    }
+
+    internal void EndCheckpoint()
+    {
+        lock (checkpointClock)
+        {
+            checkpointTicks += Stopwatch.GetTimestamp() - checkpointStarted;
+            checkpointEpoch++;
+        }
+    }
+
+    internal readonly record struct CheckpointMark(int Epoch, long At, long Ticks)
+    {
+        internal bool Overlaps(CheckpointMark end) => (Epoch & 1) != 0 || Epoch != end.Epoch;
+        internal TimeSpan Overlap(CheckpointMark end) => Stopwatch.GetElapsedTime(Ticks, end.Ticks);
+    }
+
+    internal CheckpointMark Mark()
+    {
+        lock (checkpointClock)
+        {
+            var now = Stopwatch.GetTimestamp();
+            var active = (checkpointEpoch & 1) != 0 ? now - checkpointStarted : 0;
+            return new(checkpointEpoch, now, checkpointTicks + active);
+        }
+    }
+
     internal static readonly TimeSpan EarlyWindow = TimeSpan.FromMilliseconds(250);
     private long lastCollection;
     private bool slowCommit;
     // Under the writer monitor. Only the latest successful day can be
     // attributed here. Do not label a whole cleanup window as lock contention.
     internal (long Acquired, long Committing, long Completed) LastDay;
-    private readonly TimeProvider clock;
+    internal TimeProvider Clock { get; }
     internal string? WalPath { get; }
     internal object Readers { get; } = new();
     internal object Maintenance { get; } = new();
@@ -30,11 +66,12 @@ internal sealed class LedgerGate
     // sufficient even when a slow checkpoint spans multiple commits.
     internal TimeSpan Commit(SqliteTransaction transaction, ScopeWriteProfile? profile = null)
     {
-        var start = clock.GetTimestamp();
+        var start = Clock.GetTimestamp();
+        if (profile is not null) profile.CommitStart = Mark();
         transaction.Commit();
-        lastCollection = clock.GetTimestamp();
-        if (profile is not null) profile.EndEpoch = ReadEpoch();
-        var elapsed = clock.GetElapsedTime(start, lastCollection);
+        if (profile is not null) profile.CommitEnd = Mark();
+        lastCollection = Clock.GetTimestamp();
+        var elapsed = Clock.GetElapsedTime(start, lastCollection);
         slowCommit = elapsed >= EarlyWindow;
         CollectionCommits++;
         if (CheckpointWake is { CurrentCount: 0 } wake) wake.Release();
@@ -43,7 +80,7 @@ internal sealed class LedgerGate
 
     internal LedgerGate(SqliteConnection writer, TimeProvider? time = null)
     {
-        clock = time ?? TimeProvider.System;
+        Clock = time ?? TimeProvider.System;
         using var mode = writer.CreateCommand();
         mode.CommandText = "PRAGMA journal_mode;";
         if (mode.ExecuteScalar() is "wal") WalPath = writer.DataSource;
@@ -89,7 +126,7 @@ internal sealed class LedgerGate
     // A stopped or slow collector must not stall retention indefinitely.
     // Called with the writer gate held and no open transaction.
     private TimeSpan? CollectionAge => CheckpointWake is not null && CollectionCommits != 0
-        ? clock.GetElapsedTime(lastCollection) : null;
+        ? Clock.GetElapsedTime(lastCollection) : null;
     private static readonly TimeSpan LiveWindow = TimeSpan.FromMilliseconds(1500);
     internal bool RecentCollection => CollectionAge < LiveWindow;
     internal bool RecentSlowCommit => slowCommit && RecentCollection;
