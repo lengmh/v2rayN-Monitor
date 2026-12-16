@@ -16,6 +16,10 @@ public sealed class ScopeWriteProfile
     public TimeSpan DisplayCursor { get; internal set; }
     public TimeSpan Allocation { get; internal set; }
     public TimeSpan DisplayAllocation { get; internal set; }
+    public int MinutePrepares { get; internal set; }
+    public int MinuteSlices { get; internal set; }
+    public TimeSpan MinuteExecution { get; internal set; }
+    public bool MinuteDuringCheckpoint { get; internal set; }
     public TimeSpan MinuteAllocation => Allocation - DisplayAllocation;
     public TimeSpan Remaining => Body - Directory - Registration - CursorLoad - DisplayCursor - Allocation;
     public bool BodyDuringCheckpoint { get; private set; }

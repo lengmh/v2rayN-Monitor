@@ -14,6 +14,8 @@ public sealed partial class ScopeLedger : IDisposable
     internal const long ShortInterval = 10 * TimeSpan.TicksPerSecond;
     private readonly LedgerGate gate;
     private readonly SqliteConnection connection;
+    // One statement per writer, used only under gate. Never share it with readers.
+    private SqliteCommand? minuteUpdate;
     public HistoryRetention Retention => new(connection, gate, scopes: true, display, SupportsHistorySummaries);
     private readonly TrafficDisplayStore? display;
     private readonly HistoricalSummaries? historySummaries;
@@ -837,18 +839,7 @@ public sealed partial class ScopeLedger : IDisposable
             var cumulativeUp = to == end ? upload : (long)((BigInteger)upload * (to - start) / (end - start));
             var cumulativeDown = to == end ? download : (long)((BigInteger)download * (to - start) / (end - start));
             var sliceUp = cumulativeUp - allocatedUp; var sliceDown = cumulativeDown - allocatedDown;
-            // Guard each slice before addition to keep counters as signed
-            // integers. A suppressed update aborts the whole collector batch.
-            using var update = Command(transaction, """
-                INSERT INTO scope_minutes(start_ticks,scope_id,upload,download,approximate,synthetic)
-                VALUES($at,$id,$up,$down,$approximate,0)
-                ON CONFLICT(start_ticks,scope_id) DO UPDATE SET
-                    upload=upload+excluded.upload, download=download+excluded.download,
-                    approximate=MAX(scope_minutes.approximate,excluded.approximate)
-                WHERE upload<=9223372036854775807-excluded.upload AND download<=9223372036854775807-excluded.download;
-                """, ("$at", minute), ("$id", id), ("$up", sliceUp), ("$down", sliceDown),
-                ("$approximate", approximate ? 1 : 0));
-            if (update.ExecuteNonQuery() != 1) throw new OverflowException("Minute byte sum exceeds Int64.");
+            WriteMinute(transaction, minute, id, sliceUp, sliceDown, approximate, profile);
             if (display is not null && captured is not null)
             {
                 var started = profile is null ? 0 : Stopwatch.GetTimestamp();
@@ -856,6 +847,58 @@ public sealed partial class ScopeLedger : IDisposable
                 if (profile is not null) profile.DisplayAllocation += Stopwatch.GetElapsedTime(started);
             }
             allocatedUp = cumulativeUp; allocatedDown = cumulativeDown; from = to;
+        }
+    }
+
+    private void WriteMinute(SqliteTransaction transaction, long minute, long id, long upload, long download,
+        bool approximate, ScopeWriteProfile? profile)
+    {
+        var update = minuteUpdate ?? connection.CreateCommand();
+        update.Transaction = transaction;
+        try
+        {
+            if (minuteUpdate is null)
+            {
+                // Guard each slice before addition to keep counters as signed
+                // integers. A suppressed update aborts the whole collector batch.
+                update.CommandText = """
+                    INSERT INTO scope_minutes(start_ticks,scope_id,upload,download,approximate,synthetic)
+                    VALUES($at,$id,$up,$down,$approximate,0)
+                    ON CONFLICT(start_ticks,scope_id) DO UPDATE SET
+                        upload=upload+excluded.upload, download=download+excluded.download,
+                        approximate=MAX(scope_minutes.approximate,excluded.approximate)
+                    WHERE upload<=9223372036854775807-excluded.upload AND download<=9223372036854775807-excluded.download;
+                    """;
+                foreach (var name in new[] { "$at", "$id", "$up", "$down", "$approximate" })
+                    update.Parameters.Add(name, SqliteType.Integer);
+                update.Prepare();
+                minuteUpdate = update;
+                if (profile is not null) profile.MinutePrepares++;
+            }
+            update.Parameters["$at"].Value = minute;
+            update.Parameters["$id"].Value = id;
+            update.Parameters["$up"].Value = upload;
+            update.Parameters["$down"].Value = download;
+            update.Parameters["$approximate"].Value = approximate ? 1 : 0;
+            var epoch = profile is null ? 0 : gate.ReadEpoch();
+            var start = profile is null ? 0 : Stopwatch.GetTimestamp();
+            if (update.ExecuteNonQuery() != 1) throw new OverflowException("Minute byte sum exceeds Int64.");
+            if (profile is not null)
+            {
+                profile.MinuteExecution += Stopwatch.GetElapsedTime(start);
+                profile.MinuteSlices++;
+                profile.MinuteDuringCheckpoint |= (epoch & 1) != 0 || gate.ReadEpoch() != epoch;
+            }
+        }
+        catch
+        {
+            minuteUpdate = null;
+            update.Dispose();
+            throw;
+        }
+        finally
+        {
+            if (minuteUpdate is not null) minuteUpdate.Transaction = null;
         }
     }
 
@@ -989,7 +1032,13 @@ public sealed partial class ScopeLedger : IDisposable
         // The worker owns separate connections; join it before closing the collector connection.
         historySummaries?.Dispose();
         lock (gate.Readers)
-        lock (gate) { if (disposed) return; connection.Dispose(); disposed = true; }
+        lock (gate)
+        {
+            if (disposed) return;
+            minuteUpdate?.Dispose();
+            connection.Dispose();
+            disposed = true;
+        }
     }
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(disposed, this);
     private static string Key(string instance, string node) => Uri.EscapeDataString(instance) + "/" + Uri.EscapeDataString(node);

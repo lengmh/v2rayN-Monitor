@@ -1634,15 +1634,51 @@ public sealed class LedgerTests : IDisposable
         Assert.True(timing.Remaining >= TimeSpan.Zero);
         Assert.True(timing.MinuteAllocation > TimeSpan.Zero);
         Assert.True(timing.DisplayAllocation > TimeSpan.Zero);
+        Assert.InRange(timing.MinuteExecution, TimeSpan.Zero, timing.MinuteAllocation);
+        Assert.Equal(1, timing.MinuteSlices);
+        Assert.False(timing.MinuteDuringCheckpoint);
         Assert.Equal(timing.Allocation, timing.MinuteAllocation + timing.DisplayAllocation);
         Assert.True(timing.CacheMisses >= 0);
         Assert.True(timing.PagesWritten > 0);
         Assert.False(timing.BodyDuringCheckpoint);
         Assert.False(timing.CommitDuringCheckpoint);
         Assert.Equal("duplicate", ScopeCollector.Commit(ledger, batch, out var replay).Status);
+        Assert.Equal(0, replay.MinuteSlices);
+        Assert.Equal(TimeSpan.Zero, replay.MinuteExecution);
         Assert.Null(replay.PagesWritten);
         Assert.Null(replay.CacheMisses);
         Assert.Equal(TimeSpan.Zero, replay.Commit);
+    }
+
+    [Fact]
+    public void MinuteStatementRebindsEverySliceAndCanRetryAfterSqliteAbortsTheBatch()
+    {
+        using var ledger = ScopeLedger.CreateNew(Database, true, true);
+        ScopeCollector.Commit(ledger, Batch(59, Reading("a", 0), Reading("b", 0)), out var baseline);
+        Assert.Equal(0, baseline.MinutePrepares);
+        ScopeCollector.Commit(ledger, Batch(61, Reading("a", 12, 4), Reading("b", 8, 6)), out var first);
+        Assert.Equal(1, first.MinutePrepares);
+        Assert.Equal(4, first.MinuteSlices);
+        Assert.InRange(first.MinuteExecution, TimeSpan.Zero, first.MinuteAllocation);
+        var a = ledger.GetScopes("actual_member").Single(x => x.Scope.IdentityValue == "a").Id;
+        RunSql($"""
+            CREATE TRIGGER synthetic_abort BEFORE UPDATE ON scope_minutes WHEN NEW.scope_id != {a}
+            BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;
+            """);
+        var next = Batch(62, Reading("a", 17, 9), Reading("b", 9, 8));
+        Assert.Throws<SqliteException>(() => ledger.Accept(next));
+        Assert.Equal("20", ledger.Query(ScopeAll()).Upload);
+        RunSql("DROP TRIGGER synthetic_abort;");
+        Assert.Equal("committed", ScopeCollector.Commit(ledger, next, out var retry).Status);
+        Assert.Equal(1, retry.MinutePrepares);
+        Assert.Equal(2, retry.MinuteSlices);
+        Assert.Equal("17", ledger.Query(ScopeAll(id: a)).Upload);
+        Assert.Equal("17", ledger.Query(ScopeAll()).Download);
+        ScopeCollector.Commit(ledger, Batch(63, Reading("a", 19, 9), Reading("b", 9, 10)), out var warm);
+        Assert.Equal(0, warm.MinutePrepares);
+        Assert.Equal(2, warm.MinuteSlices);
+        Assert.Equal("28", ledger.Query(ScopeAll()).Upload);
+        Assert.Equal("19", ledger.Query(ScopeAll()).Download);
     }
 
     [Fact]

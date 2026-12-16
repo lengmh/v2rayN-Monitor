@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http.Json;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using V2rayNMonitor.Core;
 using V2rayNMonitor.Server;
@@ -10,15 +11,49 @@ internal static partial class ConcurrentHistory
 {
     private const string Retention = "/api/retention";
     private const int RowsPerDay = 3 * 1440;
-    private readonly record struct Write(long Start, double Ms, ScopeWriteProfile Profile);
+    private readonly record struct Write(long Start, double Ms, ScopeWriteProfile Profile, double? CpuMs, double PauseMs);
 
-    private static string Detail(ScopeWriteProfile p)
+    // The writer is synchronous. Sample only this thread, outside the timed
+    // region. Windows CPU accounting is coarse; use it for long stalls only.
+    [DllImport("kernel32.dll")]
+    private static extern nint GetCurrentThread();
+    [DllImport("kernel32.dll")]
+    private static extern bool GetThreadTimes(nint thread, out long created, out long exited, out long kernel, out long user);
+
+    private static TimeSpan? ThreadCpu() => OperatingSystem.IsWindows() &&
+        GetThreadTimes(GetCurrentThread(), out _, out _, out var kernel, out var user)
+        ? TimeSpan.FromTicks(kernel + user) : null;
+
+    private static Write Measure(ScopeLedger ledger, DateTimeOffset today, int i)
     {
-        if (p.Remaining < TimeSpan.Zero || p.MinuteAllocation < TimeSpan.Zero) throw new Exception("Overlapping transaction timings");
+        var batch = Batch(today, i);
+        var cpu = ThreadCpu();
+        var pause = GC.GetTotalPauseDuration();
+        var start = Stopwatch.GetTimestamp();
+        var result = ScopeCollector.Commit(ledger, batch, out var profile);
+        var elapsed = Stopwatch.GetElapsedTime(start);
+        var paused = GC.GetTotalPauseDuration() - pause;
+        var used = ThreadCpu() - cpu;
+        if (result.Status != "committed" || result.Scopes.Count != 2 ||
+            result.Scopes.Values.Any(x => x != (i == 0 ? "baseline" : "recorded")))
+            throw new Exception("Lost a sample while reading or removing old days");
+        // The two fixture counters advance exactly one second per sample.
+        if (profile.MinuteSlices != (i == 0 ? 0 : 2) || profile.MinutePrepares != (i == 1 ? 1 : 0))
+            throw new Exception("Unexpected minute writes or repeated statement preparation");
+        if (profile.Remaining < TimeSpan.Zero || profile.MinuteExecution > profile.MinuteAllocation)
+            throw new Exception("Overlapping transaction timings");
+        return new(start, elapsed.TotalMilliseconds, profile, used?.TotalMilliseconds, paused.TotalMilliseconds);
+    }
+
+    private static string Detail(Write peak)
+    {
+        var p = peak.Profile;
         return $"body directory/register/load/display/allocate/rest {p.Directory.TotalMilliseconds:F2}/" +
             $"{p.Registration.TotalMilliseconds:F2}/{p.CursorLoad.TotalMilliseconds:F2}/{p.DisplayCursor.TotalMilliseconds:F2}/" +
             $"{p.Allocation.TotalMilliseconds:F2}/{p.Remaining.TotalMilliseconds:F2} ms, " +
             $"allocation minute/display {p.MinuteAllocation.TotalMilliseconds:F2}/{p.DisplayAllocation.TotalMilliseconds:F2} ms, " +
+            $"minute SQL {p.MinuteExecution.TotalMilliseconds:F2} ms, minute checkpoint {p.MinuteDuringCheckpoint}, " +
+            $"write thread CPU/GC pause {peak.CpuMs?.ToString("F2") ?? "n/a"}/{peak.PauseMs:F2} ms, " +
             $"cache misses/written pages {p.CacheMisses}/{p.PagesWritten}, " +
             $"checkpoint overlap body/commit {p.BodyDuringCheckpoint}/{p.CommitDuringCheckpoint}";
     }
@@ -92,14 +127,8 @@ internal static partial class ConcurrentHistory
                 {
                     for (int i = 0; ; i++)
                     {
-                        var batch = Batch(today, i);
-                        var clock = Stopwatch.GetTimestamp();
-                        var commit = ScopeCollector.Commit(ledger, batch, out var profile);
-                        var elapsed = Stopwatch.GetElapsedTime(clock).TotalMilliseconds;
-                        if (commit.Status != "committed" || commit.Scopes.Count != 2 ||
-                            commit.Scopes.Values.Any(status => status != (i == 0 ? "baseline" : "recorded")))
-                            throw new Exception("Lost a sample while reading or removing old days");
-                        if (i > 0) writes.Add(new(clock, elapsed, profile));
+                        var write = Measure(ledger, today, i);
+                        if (i > 0) writes.Add(write);
                         Volatile.Write(ref submitted, i);
                         if (i == 1) ready.TrySetResult();
                         if (stop.Token.WaitHandle.WaitOne(paced ? 1000 : 5)) break;
@@ -180,11 +209,25 @@ internal static partial class ConcurrentHistory
                 return $"{Quantile(values.Select(w => w.Ms).ToList(), 95):F2}/{peak.Ms:F2} ms " +
                     $"(peak gate/commit/other {p.Gate.TotalMilliseconds:F2}/{p.Commit.TotalMilliseconds:F2}/{Math.Max(0, other):F2} ms) " +
                     $"(other begin/body/outside {p.Begin.TotalMilliseconds:F2}/{p.Body.TotalMilliseconds:F2}/{Math.Max(0, outside):F2} ms) " +
-                    $"({Detail(p)}), " +
-                    $"gate p95/max {TailTimes(values.Select(w => w.Profile.Gate.TotalMilliseconds).ToList())}, " +
-                    $"commit p95/max {TailTimes(values.Select(w => w.Profile.Commit.TotalMilliseconds).ToList())}, " +
-                    $"commits overlapping checkpoint {values.Count(w => w.Profile.CommitDuringCheckpoint)}";
+                    $"({Detail(peak)}), {PhaseTails(values)}";
             }
+            // Same hot writer and cadence, no more concurrent HTTP requests
+            // or retention. Normal background WAL maintenance stays enabled.
+            var control = "";
+            if (extended && name == "default")
+            {
+                var alone = new List<Write>();
+                for (var i = 1; i <= 60; i++)
+                {
+                    Thread.Sleep(5);
+                    alone.Add(Measure(ledger, today, submitted + i));
+                }
+                var end = submitted + alone.Count;
+                if (Validate(ledger.Query(query), baseline, today, end, end) != remaining)
+                    throw new Exception("Writer control changed the retention boundary");
+                control = $", {alone.Count} writer-only writes p95/max {Tail(alone)}";
+            }
+
             var completed = server.LastCleanup ?? throw new Exception("Missing cleanup measurements");
             Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, " +
                 $"server start {startup.Elapsed.TotalMilliseconds:F1} ms, first HTTP {cold.Elapsed.TotalMilliseconds:F1} ms, " +
@@ -196,7 +239,7 @@ internal static partial class ConcurrentHistory
                 $"window {Stopwatch.GetElapsedTime(cleanupStart, cleanupEnd).TotalMilliseconds:F1} ms, " +
                 $"{afterCleanup.Count} post-clean writes p95/max {Tail(afterCleanup)}{memory}, " +
                 $"{DayTiming(completed)}, " +
-                $"{completed.CheckpointCount} checkpoint passes in {completed.CheckpointTime.TotalMilliseconds:F1} ms");
+                $"{completed.CheckpointCount} checkpoint passes in {completed.CheckpointTime.TotalMilliseconds:F1} ms{control}");
 
             if (extended && process is not null)
             {
@@ -270,6 +313,30 @@ internal static partial class ConcurrentHistory
                 throw new Exception("Partial live batch in historical totals");
         }
         return count;
+    }
+
+    private static string PhaseTails(List<Write> values)
+    {
+        // Compare the same phase with and without a concurrent checkpoint.
+        // A long phase is more likely to overlap. This is not a causal test.
+        static string Split(IEnumerable<Write> writes, Func<ScopeWriteProfile, bool> overlap,
+            Func<ScopeWriteProfile, TimeSpan> duration)
+        {
+            string Group(bool active)
+            {
+                var times = writes.Where(w => overlap(w.Profile) == active)
+                    .Select(w => duration(w.Profile).TotalMilliseconds).ToList();
+                return times.Count == 0 ? "0 n/a" : $"{times.Count} {TailTimes(times)}";
+            }
+            return $"[{Group(true)} | {Group(false)}]";
+        }
+
+        return $"gate p95/max {TailTimes(values.Select(w => w.Profile.Gate.TotalMilliseconds).ToList())}, " +
+            $"commit p95/max {TailTimes(values.Select(w => w.Profile.Commit.TotalMilliseconds).ToList())}, " +
+            $"commits overlapping checkpoint {values.Count(w => w.Profile.CommitDuringCheckpoint)}, " +
+            $"checkpoint [overlap | clear] count p95/max, " +
+            $"minute SQL {Split(values, p => p.MinuteDuringCheckpoint, p => p.MinuteExecution)}, " +
+            $"commit {Split(values, p => p.CommitDuringCheckpoint, p => p.Commit)}";
     }
 
     private static string TailTimes(List<double> values) => $"{Quantile(values, 95):F2}/{values.Max():F2} ms";
