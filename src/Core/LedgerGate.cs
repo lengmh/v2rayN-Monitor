@@ -8,6 +8,8 @@ namespace V2rayNMonitor.Core;
 internal sealed class LedgerGate
 {
     private int waiting;
+    private long lastCollection;
+    private readonly TimeProvider clock;
     internal string? WalPath { get; }
     internal object Readers { get; } = new();
     internal object Maintenance { get; } = new();
@@ -22,12 +24,14 @@ internal sealed class LedgerGate
         transaction.Commit();
         var elapsed = Stopwatch.GetElapsedTime(start);
         CollectionCommits++;
+        lastCollection = clock.GetTimestamp();
         if (CheckpointWake is { CurrentCount: 0 } wake) wake.Release();
         return elapsed;
     }
 
-    internal LedgerGate(SqliteConnection writer)
+    internal LedgerGate(SqliteConnection writer, TimeProvider? time = null)
     {
+        clock = time ?? TimeProvider.System;
         using var mode = writer.CreateCommand();
         mode.CommandText = "PRAGMA journal_mode;";
         if (mode.ExecuteScalar() is "wal") WalPath = writer.DataSource;
@@ -64,6 +68,36 @@ internal sealed class LedgerGate
             Monitor.Wait(this, 25);
         }
         token.ThrowIfCancellationRequested();
+    }
+
+    // The tray waits one second *after* a collection. Start a full day's
+    // work early in that interval, or let the next sample through first.
+    // A stopped or slow collector must not stall retention indefinitely.
+    // Called with the writer gate held and no open transaction.
+    internal bool NearNextCollection
+    {
+        get
+        {
+            if (CheckpointWake is null || CollectionCommits == 0) return false;
+            var age = clock.GetElapsedTime(lastCollection);
+            return age >= TimeSpan.FromMilliseconds(250) && age < TimeSpan.FromMilliseconds(1500);
+        }
+    }
+
+    internal bool WaitForWindow(CancellationToken token)
+    {
+        if (!NearNextCollection) return false;
+        var previous = CollectionCommits;
+        var started = Stopwatch.GetTimestamp();
+        do
+        {
+            token.ThrowIfCancellationRequested();
+            Monitor.Wait(this, 25);
+        }
+        while (previous == CollectionCommits && NearNextCollection &&
+            Stopwatch.GetElapsedTime(started) < TimeSpan.FromMilliseconds(1250));
+        token.ThrowIfCancellationRequested();
+        return true;
     }
 
     internal static SqliteConnection OpenConnection(string path, bool writable)

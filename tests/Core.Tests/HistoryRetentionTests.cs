@@ -164,6 +164,68 @@ public sealed class HistoryRetentionTests : IDisposable
         Assert.Equal(1L, Sql("SELECT count(*) FROM scope_minutes"));
     }
 
+    private sealed class CollectionClock : TimeProvider
+    {
+        public long Milliseconds;
+        public readonly TaskCompletionSource Observed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override long TimestampFrequency => 1000;
+        public override long GetTimestamp()
+        {
+            var now = Volatile.Read(ref Milliseconds);
+            if (now != 0) Observed.TrySetResult();
+            return now;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LateMaintenanceYieldsBeforeBeginningADayAndCanBeCancelled(bool cancel)
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        var clock = new CollectionClock();
+        using var ledger = new ScopeLedger(PathOf(), clock);
+        using var shutdown = new CancellationTokenSource();
+        using var pause = new CancellationTokenSource();
+        var cleaner = ledger.Retention;
+        var worker = cleaner.RunCheckpointsAsync(shutdown.Token);
+        ScopeBatch Reading(int second) => new("synthetic", "p", "g", Today.AddSeconds(second),
+            [new(new("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a"), second, 0)], []);
+        try
+        {
+            ledger.Accept(Reading(0));
+            Sql($"INSERT INTO scope_minutes VALUES({Today.AddDays(-2).UtcTicks},1,1,0,0,1)");
+            Volatile.Write(ref clock.Milliseconds, 850);
+            var cleanup = Task.Run(() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token,
+                committed: _ => Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"))));
+            await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (cancel)
+            {
+                pause.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cleanup);
+                Assert.Equal(Today.AddDays(-2).UtcTicks, Sql("SELECT start_ticks FROM scope_minutes"));
+            }
+            else
+            {
+                Assert.Equal("committed", ledger.Accept(Reading(1)).Status);
+                var result = await cleanup.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(1, result.Days);
+                Assert.True(result.WindowWait > TimeSpan.Zero);
+                Assert.Equal(1L, Sql("SELECT count(*) FROM scope_minutes"));
+                Assert.Equal(Today.UtcTicks, Sql("SELECT start_ticks FROM scope_minutes"));
+                var json = System.Text.Json.JsonSerializer.Serialize(result);
+                Assert.DoesNotContain("SlowestDay", json);
+                Assert.DoesNotContain("WindowWait", json);
+            }
+        }
+        finally
+        {
+            pause.Cancel();
+            shutdown.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
     [Fact]
     public void ConcurrentCollectionDefersCompactionButNotDeletion()
     {

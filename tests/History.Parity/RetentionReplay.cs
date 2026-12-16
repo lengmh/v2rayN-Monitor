@@ -173,7 +173,7 @@ internal static class RetentionReplay
             $"{result.Before.UsedBytes} to {result.After.UsedBytes} used bytes, removed {result.Days} days, " +
             $"open {startup:F1} ms (integrity {opened.StartupChecks.Integrity.TotalMilliseconds:F1}, " +
             $"foreign keys {opened.StartupChecks.ForeignKeys.TotalMilliseconds:F1} ms), " +
-            $"day {read:F1} ms{monthTiming}, cleanup {prune:F1} ms, longest day lock {result.LongestDayLock.TotalMilliseconds:F1} ms, " +
+            $"day {read:F1} ms{monthTiming}, cleanup {prune:F1} ms, {ConcurrentHistory.DayTiming(result)}, " +
             $"{result.CheckpointCount} checkpoint passes in {result.CheckpointTime.TotalMilliseconds:F1} ms.");
     }
 }

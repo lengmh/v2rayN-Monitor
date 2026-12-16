@@ -138,7 +138,11 @@ public static class ScopeCollector
     // directory lookup and Accept share the same reentrant writer gate.
     public static ScopeCommit Commit(ScopeLedger ledger, ScopeBatch completeDirectory,
         out TimeSpan gateWait, out TimeSpan commitTime) =>
-        ledger.Accept(completeDirectory, true, out gateWait, out commitTime);
+        ledger.Accept(completeDirectory, true, out gateWait, out commitTime, out _, out _);
+
+    public static ScopeCommit Commit(ScopeLedger ledger, ScopeBatch completeDirectory,
+        out TimeSpan gateWait, out TimeSpan commitTime, out TimeSpan beginTime, out TimeSpan bodyTime) =>
+        ledger.Accept(completeDirectory, true, out gateWait, out commitTime, out beginTime, out bodyTime);
 
     /// <summary>Display-only rate between two committed batches, never a source for accounting.</summary>
     public static (string? Upload, string? Download) Rates(ScopeBatch? previous, ScopeBatch current)

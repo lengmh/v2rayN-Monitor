@@ -28,10 +28,18 @@ public sealed record HistoryPolicy([property: JsonRequired] bool Enabled = false
 
 public sealed record HistoryUsage(long UsedBytes, long FreeBytes, bool Incremental, bool OverLimit);
 public sealed record HistoryPreview(HistoryUsage Usage, DateOnly Today, DateOnly? OldestDay, DateOnly? KeepFrom, bool WouldDelete);
+public readonly record struct DayCleanupTiming(TimeSpan Plan, TimeSpan Begin, TimeSpan Ranges, TimeSpan Display,
+    TimeSpan Summaries, TimeSpan Commit)
+{
+    public TimeSpan Total => Plan + Begin + Ranges + Display + Summaries + Commit;
+}
+
 public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int Days, DateOnly? RemovedThrough)
 {
     // Local diagnostics only. Neither persisted in retention.json nor sent over HTTP.
-    [JsonIgnore] public TimeSpan LongestDayLock { get; init; }
+    [JsonIgnore] public TimeSpan LongestDayLock => SlowestDay.Total;
+    [JsonIgnore] public DayCleanupTiming SlowestDay { get; init; }
+    [JsonIgnore] public TimeSpan WindowWait { get; init; }
     [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
     [JsonIgnore] public int CheckpointCount { get; init; }
 }
@@ -154,7 +162,9 @@ public sealed class HistoryRetention
     private HistoryCleanup Clean(HistoryPolicy policy, HistoryPreview plan, TimeZoneInfo zone,
         CancellationToken cancellationToken, Action<DateOnly>? committed, SqliteConnection? wal, long threshold)
     {
-        var longest = TimeSpan.Zero;
+        var longest = default(DayCleanupTiming);
+        var windowWait = TimeSpan.Zero;
+        var alreadyWaited = false;
         var checkpointTime = TimeSpan.Zero;
         var checkpoints = 0;
         using var probe = wal?.CreateCommand();
@@ -191,10 +201,21 @@ public sealed class HistoryRetention
                 if (Oldest(zone) is not { } day || day >= plan.Today ||
                     !usage.OverLimit && !(day < plan.KeepFrom)) break;
                 var cutoff = Midnight(day.AddDays(1), zone);
+                var planned = Stopwatch.GetTimestamp();
+                if (!alreadyWaited && gate.WaitForWindow(cancellationToken))
+                {
+                    // The writer gate was released. Recheck both quota and
+                    // oldest interval before making any irreversible change.
+                    alreadyWaited = true;
+                    windowWait += Stopwatch.GetElapsedTime(planned);
+                    continue;
+                }
                 using var tx = db.BeginTransaction();
+                var begun = Stopwatch.GetTimestamp();
                 var removed = DeleteRanges("", tx, cutoff);
                 if (scopes) removed += DeleteRanges("scope_", tx, cutoff);
                 if (removed == 0) throw new InvalidOperationException("No complete history interval was removed.");
+                var ranges = Stopwatch.GetTimestamp();
                 if (display is not null)
                 {
                     var entities = "SELECT node_key FROM nodes" +
@@ -208,6 +229,7 @@ public sealed class HistoryRetention
                             ? "DELETE FROM ui_snapshot_pool WHERE NOT EXISTS (SELECT 1 FROM ui_display_records WHERE snapshot=ui_snapshot_pool.id)"
                             : "DELETE FROM ui_snapshot_pool WHERE id NOT IN (SELECT snapshot FROM ui_display_records)", tx);
                 }
+                var displayed = Stopwatch.GetTimestamp();
                 // Triggers advance revisions for the affected days, including partial
                 // summary days. Preserve those revisions to reject in-flight rebuilds.
                 if (summaries)
@@ -217,11 +239,16 @@ public sealed class HistoryRetention
                             WHERE c.revision<>d.revision)
                         """, tx);
                 cancellationToken.ThrowIfCancellationRequested();
+                var committing = Stopwatch.GetTimestamp();
                 tx.Commit();
+                var completed = Stopwatch.GetTimestamp();
+                alreadyWaited = false;
                 through = day;
                 days++;
-                var held = Stopwatch.GetElapsedTime(acquired);
-                if (held > longest) longest = held;
+                if (Stopwatch.GetElapsedTime(acquired, completed) > longest.Total)
+                    longest = new(Stopwatch.GetElapsedTime(acquired, planned), Stopwatch.GetElapsedTime(planned, begun),
+                        Stopwatch.GetElapsedTime(begun, ranges), Stopwatch.GetElapsedTime(ranges, displayed),
+                        Stopwatch.GetElapsedTime(displayed, committing), Stopwatch.GetElapsedTime(committing, completed));
             }
             committed?.Invoke(through.Value);
             Flush();
@@ -237,7 +264,7 @@ public sealed class HistoryRetention
             lock (gate)
             {
                 gate.YieldToCollectors(cancellationToken);
-                if (gate.CollectionCommits != initialCommits) break;
+                if (gate.CollectionCommits != initialCommits || gate.NearNextCollection) break;
                 var before = usage.FreeBytes;
                 Execute($"PRAGMA incremental_vacuum({pagesPerBatch})");
                 usage = Usage(policy);
@@ -249,12 +276,12 @@ public sealed class HistoryRetention
         if (days > 0 || reclaimed)
         {
             bool quiet;
-            lock (gate) quiet = gate.CollectionCommits == initialCommits;
+            lock (gate) quiet = gate.CollectionCommits == initialCommits && !gate.NearNextCollection;
             // Do not compete with a live collector for TRUNCATE's writer lock.
             Flush(last: true, truncate: quiet);
         }
         return new(plan.Usage, usage, days, through)
-            { LongestDayLock = longest, CheckpointTime = checkpointTime, CheckpointCount = checkpoints };
+            { SlowestDay = longest, WindowWait = windowWait, CheckpointTime = checkpointTime, CheckpointCount = checkpoints };
     }
 
     // PASSIVE copies available WAL pages without taking the writer lock. A reader

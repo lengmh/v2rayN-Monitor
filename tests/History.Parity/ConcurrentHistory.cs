@@ -10,7 +10,7 @@ internal static class ConcurrentHistory
 {
     private const string Retention = "/api/retention";
     private const int RowsPerDay = 3 * 1440;
-    private readonly record struct Write(long Start, double Ms, double WaitMs, double CommitMs);
+    private readonly record struct Write(long Start, double Ms, double WaitMs, double CommitMs, double BeginMs, double BodyMs);
 
     internal static async Task Run(string root, string binary, Action<string, DateTimeOffset, int, bool> seed, bool extended,
         bool paced = false)
@@ -83,12 +83,14 @@ internal static class ConcurrentHistory
                     {
                         var batch = Batch(today, i);
                         var clock = Stopwatch.GetTimestamp();
-                        var commit = ScopeCollector.Commit(ledger, batch, out var wait, out var committing);
+                        var commit = ScopeCollector.Commit(ledger, batch, out var wait, out var committing,
+                            out var begin, out var body);
                         var elapsed = Stopwatch.GetElapsedTime(clock).TotalMilliseconds;
                         if (commit.Status != "committed" || commit.Scopes.Count != 2 ||
                             commit.Scopes.Values.Any(status => status != (i == 0 ? "baseline" : "recorded")))
                             throw new Exception("Lost a sample while reading or removing old days");
-                        if (i > 0) writes.Add(new(clock, elapsed, wait.TotalMilliseconds, committing.TotalMilliseconds));
+                        if (i > 0) writes.Add(new(clock, elapsed, wait.TotalMilliseconds, committing.TotalMilliseconds,
+                            begin.TotalMilliseconds, body.TotalMilliseconds));
                         Volatile.Write(ref submitted, i);
                         if (i == 1) ready.TrySetResult();
                         if (stop.Token.WaitHandle.WaitOne(paced ? 1000 : 5)) break;
@@ -163,9 +165,11 @@ internal static class ConcurrentHistory
                 // Attribute the same slowest write, never sum unrelated maxima.
                 var peak = values.MaxBy(w => w.Ms);
                 var other = peak.Ms - peak.WaitMs - peak.CommitMs;
-                if (other < -0.001) throw new Exception("Overlapping write timings");
+                var outside = other - peak.BeginMs - peak.BodyMs;
+                if (outside < -0.001) throw new Exception("Overlapping write timings");
                 return $"{Quantile(values.Select(w => w.Ms).ToList(), 95):F2}/{peak.Ms:F2} ms " +
-                    $"(peak gate/commit/other {peak.WaitMs:F2}/{peak.CommitMs:F2}/{Math.Max(0, other):F2} ms)";
+                    $"(peak gate/commit/other {peak.WaitMs:F2}/{peak.CommitMs:F2}/{Math.Max(0, other):F2} ms) " +
+                    $"(other begin/body/outside {peak.BeginMs:F2}/{peak.BodyMs:F2}/{Math.Max(0, outside):F2} ms)";
             }
             var completed = server.LastCleanup ?? throw new Exception("Missing cleanup measurements");
             Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, " +
@@ -177,7 +181,7 @@ internal static class ConcurrentHistory
                 $"{duringCleanup.Count} cleanup window writes p95/max {Tail(duringCleanup)}, " +
                 $"window {Stopwatch.GetElapsedTime(cleanupStart, cleanupEnd).TotalMilliseconds:F1} ms, " +
                 $"{afterCleanup.Count} post-clean writes p95/max {Tail(afterCleanup)}{memory}, " +
-                $"longest day lock {completed.LongestDayLock.TotalMilliseconds:F1} ms, " +
+                $"{DayTiming(completed)}, " +
                 $"{completed.CheckpointCount} checkpoint passes in {completed.CheckpointTime.TotalMilliseconds:F1} ms");
 
             if (extended && process is not null)
@@ -211,6 +215,15 @@ internal static class ConcurrentHistory
                 previous = int.Parse(history!.Series[^1].Upload) / 7;
             }
         }
+    }
+
+    internal static string DayTiming(HistoryCleanup result)
+    {
+        var d = result.SlowestDay;
+        return $"longest day lock {result.LongestDayLock.TotalMilliseconds:F1} ms " +
+            $"(plan/begin/ranges/display/summaries/commit {d.Plan.TotalMilliseconds:F1}/{d.Begin.TotalMilliseconds:F1}/" +
+            $"{d.Ranges.TotalMilliseconds:F1}/{d.Display.TotalMilliseconds:F1}/{d.Summaries.TotalMilliseconds:F1}/{d.Commit.TotalMilliseconds:F1} ms), " +
+            $"collection window wait {result.WindowWait.TotalMilliseconds:F1} ms";
     }
 
     private static ScopeBatch Batch(DateTimeOffset day, int n)

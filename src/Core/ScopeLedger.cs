@@ -52,7 +52,7 @@ public sealed partial class ScopeLedger : IDisposable
             StartupChecks = ValidateSchema(connection, null, version);
             display = TrafficDisplayStore.Open(connection);
             Execute(null, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;");
-            gate = new(connection);
+            gate = new(connection, timeProvider);
             SupportsHistorySummaries = HistoricalSummaries.IsInitialized(connection, null);
             if (SupportsHistorySummaries && (!SupportsProbes || display is null))
                 throw new InvalidOperationException("Historical summaries require an explicitly initialized v3 display ledger.");
@@ -98,11 +98,12 @@ public sealed partial class ScopeLedger : IDisposable
         return new ScopeLedger(path);
     }
 
-    public ScopeCommit Accept(ScopeBatch batch) => Accept(batch, false, out _, out _);
+    public ScopeCommit Accept(ScopeBatch batch) => Accept(batch, false, out _, out _, out _, out _);
 
-    internal ScopeCommit Accept(ScopeBatch batch, bool completeDirectory, out TimeSpan gateWait, out TimeSpan commitTime)
+    internal ScopeCommit Accept(ScopeBatch batch, bool completeDirectory, out TimeSpan gateWait, out TimeSpan commitTime,
+        out TimeSpan beginTime, out TimeSpan bodyTime)
     {
-        commitTime = TimeSpan.Zero;
+        commitTime = bodyTime = TimeSpan.Zero;
         ArgumentNullException.ThrowIfNull(batch);
         ArgumentException.ThrowIfNullOrWhiteSpace(batch.InstanceId);
         ArgumentException.ThrowIfNullOrWhiteSpace(batch.SessionId);
@@ -130,7 +131,10 @@ public sealed partial class ScopeLedger : IDisposable
         {
             gateWait = Stopwatch.GetElapsedTime(waiting);
             ThrowIfDisposed();
+            var begin = Stopwatch.GetTimestamp();
             using var transaction = connection.BeginTransaction();
+            var body = Stopwatch.GetTimestamp();
+            beginTime = Stopwatch.GetElapsedTime(begin, body);
             // The unique identity index covers all four columns. Read only this
             // instance, once, in the same snapshot used for replay detection.
             var omitted = new List<long>();
@@ -249,6 +253,7 @@ public sealed partial class ScopeLedger : IDisposable
                 UPDATE scope_gaps SET end_ticks=MAX(end_ticks,$at),is_open=0
                 WHERE scope_id IS NULL AND origin='collector' AND is_open=1;
                 """, ("$at", at));
+            bodyTime = Stopwatch.GetElapsedTime(body);
             commitTime = gate.Commit(transaction);
             return new("committed", statuses);
         }
