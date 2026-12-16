@@ -38,6 +38,8 @@ function Save-Measurements([string]$Line) {
     Write-Host $Line
     if ($Line -match '^(Synthetic tray ready |PASS: (synthetic Windows tray |upgrade |concurrent |steady |rust[-a-z]* cancelled a live worker |dashboard (default|rust), |crash recovery, |capacity |\d+ synthetic dates per layout, )|(inline|compact), churn=)') {
         $summary.Add($Line)
+    } elseif ($Line -match '^(v2 month|raw month|empty|warm|3 invalid): p50 ') {
+        $summary.Add("Synthetic history profile (ms, alloc MiB): $Line")
     }
 }
 
@@ -108,6 +110,15 @@ try {
     node web/tests/dashboard-profile.mjs $dashboardRounds $reader --summary $browser |
         ForEach-Object { Save-Measurements $_ }
     if ($summary.Count -ne 5) { throw 'Missing dashboard comparison.' }
+
+    if ($Extended) {
+        $stage = 'history query profile'
+        Write-Host 'Checking 45-day synthetic history with and without daily summaries...'
+        $before = $summary.Count
+        dotnet run --no-build --project tests/History.Parity -c Release -- --profile |
+            ForEach-Object { Save-Measurements $_ }
+        if ($summary.Count -ne $before + 5) { throw 'Incomplete history query profile.' }
+    }
 
     $stage = 'upgrade and rollback'
     # Only read the original checkout. Shallow CI checkouts lack the previous

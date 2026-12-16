@@ -3014,6 +3014,35 @@ public sealed class LedgerTests : IDisposable
     private static string SummaryResult(ScopeLedger ledger, ScopeQuery query, Action<ScopeQueryMetrics>? observer = null) =>
         System.Text.Json.JsonSerializer.Serialize(ledger.Query(query, observer: observer));
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MonthlyScanMatchesRawWhenInterleavedSnapshotsRepeatAndChange(bool compact)
+    {
+        using (var seed = ScopeLedger.CreateNew(Database, includeProbes: true, includeDisplayMetadata: true))
+        {
+            // Equal byte lengths do not imply equal names or rates. The long
+            // snapshot bypasses the byte cache between two repeated names.
+            string[] names = ["甲 1x", "甲 1x", "乙 2x", "乙 2x", new string('z', 4200), "乙 2x"];
+            for (var minute = 0; minute < names.Length; minute++)
+            for (var second = 0; second < 4; second++)
+            {
+                var name = minute == 2 && second < 2 ? names[0] : names[minute];
+                var count = minute * 4 + second;
+                seed.Accept(new("instance", "process", "generation", SummaryEpoch.AddMinutes(minute).AddSeconds(second),
+                    [new(Member("a") with { CapturedName = new(name, "Synthetic") }, count, count * 2),
+                     new(Member("b") with { CapturedName = new("丙 3x") }, count * 3, count)], []));
+            }
+        }
+        Assert.True(SummaryScalar("SELECT max(length(snapshot)) FROM ui_display_records") > 4096);
+        Assert.True(SummaryScalar("SELECT count(*) FROM ui_display_records WHERE kind=0") > 12);
+        var path = compact ? Path.Combine(directory, "compact.db") : Database;
+        if (compact) ScopeLedgerMigration.CreateStorageCopy(Database, path, true);
+        using var ledger = new ScopeLedger(path, new SummaryClock(SummaryEpoch.AddDays(4)));
+        Assert.Equal(RawSummaryResult(ledger, SummaryMonth),
+            SummaryResult(ledger, SummaryMonth, m => Assert.Equal(1, m.RawSummaryDays)));
+    }
+
     [Fact]
     public async Task HistoricalSummaryKeepsTiedScopesAndSplitSnapshotsInPageOrder()
     {

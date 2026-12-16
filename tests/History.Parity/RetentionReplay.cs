@@ -136,9 +136,19 @@ internal static class RetentionReplay
         {
             var end = new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, TimeSpan.FromHours(8));
             var month = new ScopeQuery("local_proxy", end.AddMonths(-1), end, "Asia/Shanghai") { NonZeroRecords = true };
+            // The capacity fixture has no persisted summaries. Measure the
+            // first and repeat scans separately from startup and the day query.
+            var allocated = GC.GetAllocatedBytesForCurrentThread();
             clock.Restart();
             var history = opened.Query(month);
-            monthTiming = $", month {clock.Elapsed.TotalMilliseconds:F1} ms";
+            var first = clock.Elapsed.TotalMilliseconds;
+            allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+            clock.Restart();
+            var repeat = opened.Query(month);
+            var second = clock.Elapsed.TotalMilliseconds;
+            monthTiming = $", month {first:F1} ms ({allocated / 1048576.0:F1} MiB allocated), repeat {second:F1} ms";
+            if (JsonSerializer.Serialize(history) != JsonSerializer.Serialize(repeat))
+                throw new Exception("Repeated capacity month changed");
             if (history.RecordCount != (month.End - month.Start).Days * perDay || history.Records.Count != 50)
                 throw new Exception("Incomplete synthetic month");
             compare(path, opened, month);

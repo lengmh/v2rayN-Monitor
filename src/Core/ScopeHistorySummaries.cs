@@ -347,6 +347,32 @@ public sealed partial class ScopeLedger
                 r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.IsDBNull(5) ? null : r.GetString(5))); }
             return rows;
         }
+        // Compare only while SQLite owns the current row. Never retain its buffer
+        // across a column conversion or Read(). Keep at most one small key per
+        // scope so a changing rate cannot fill a day-sized dictionary.
+        private sealed class DaySnapshots
+        {
+            private readonly Dictionary<long, (byte[] Key, TrafficDisplayStore.Snapshot Value)> last = [];
+
+            public TrafficDisplayStore.Snapshot Read(SqliteDataReader reader, long id)
+            {
+                const int column = 12;
+                var bytes = SQLitePCL.raw.sqlite3_column_blob(reader.Handle!, column);
+                var known = last.TryGetValue(id, out var entry);
+                if (known && bytes.SequenceEqual(entry.Key)) return entry.Value;
+                byte[]? key = null;
+                if (bytes.Length is > 0 and <= 4096 && (known || last.Count < 256))
+                {
+                    key = known && entry.Key.Length == bytes.Length ? entry.Key : new byte[bytes.Length];
+                    bytes.CopyTo(key);
+                }
+                var value = JsonSerializer.Deserialize<TrafficDisplayStore.Snapshot>(reader.GetString(column))
+                    ?? throw new InvalidOperationException("Invalid stored display snapshot.");
+                if (key is not null) last[id] = (key, value);
+                return value;
+            }
+        }
+
         // Stream one source minute and its ordered evidence at a time. Only
         // the first 50 details and the daily aggregates survive the scan.
         private static Piece ScanDay(SqliteConnection db, SqliteTransaction tx, long day, ScopeQuery query,
@@ -355,7 +381,7 @@ public sealed partial class ScopeLedger
             var part = new Aggregate(query, minutesOnly: true);
             var directory = new Dictionary<long, StoredScope>();
             var projections = new Dictionary<long, ScopeProjection>();
-            var snapshots = new Dictionary<string, TrafficDisplayStore.Snapshot>(StringComparer.Ordinal);
+            var snapshots = new DaySnapshots();
             var rates = new Dictionary<string, BigInteger>(StringComparer.Ordinal);
             List<(long Row, TrafficDisplayStore.Part Value)> values = [];
             List<TrafficDisplayStore.Part> ordered = [];
@@ -380,14 +406,17 @@ public sealed partial class ScopeLedger
                 ("$ids", query.ScopeIds is null ? null : JsonSerializer.Serialize(query.ScopeIds)));
             using var reader = cmd.ExecuteReader();
             var more = reader.Read();
+            long nextAt = more ? reader.GetInt64(0) : 0, nextId = more ? reader.GetInt64(1) : 0;
             while (more)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var at = reader.GetInt64(0); var id = reader.GetInt64(1);
-                if (!directory.ContainsKey(id))
+                var at = nextAt; var id = nextId;
+                if (!projections.TryGetValue(id, out var scope))
+                {
                     directory.Add(id, new(reader.GetString(7), reader.GetString(8),
                         reader.IsDBNull(9) ? null : reader.GetString(9), reader.IsDBNull(10) ? null : reader.GetString(10)));
-                var scope = Projection(id, directory, projections);
+                    scope = Projection(id, directory, projections);
+                }
                 var row = new StoredTraffic(at, at + Minute, id, reader.GetInt64(2), reader.GetInt64(3),
                     reader.GetBoolean(4) ? "synthetic" : reader.GetBoolean(5) ? "approximate" : "measured",
                     0, reader.GetBoolean(6));
@@ -398,15 +427,17 @@ public sealed partial class ScopeLedger
                     cancellationToken.ThrowIfCancellationRequested();
                     if (!reader.IsDBNull(11))
                     {
-                        var json = reader.GetString(12);
-                        if (!snapshots.TryGetValue(json, out var snapshot))
-                            snapshots.Add(json, snapshot = JsonSerializer.Deserialize<TrafficDisplayStore.Snapshot>(json)
-                                ?? throw new InvalidOperationException("Invalid stored display snapshot."));
+                        var snapshot = snapshots.Read(reader, id);
                         values.Add((reader.GetInt64(11), new(snapshot, reader.GetInt64(13), reader.GetInt64(14))));
                         displayRows++;
                     }
                     more = reader.Read();
-                } while (more && reader.GetInt64(0) == at && reader.GetInt64(1) == id);
+                    if (more)
+                    {
+                        nextAt = reader.GetInt64(0);
+                        nextId = reader.GetInt64(1);
+                    }
+                } while (more && nextAt == at && nextId == id);
                 // A complete single snapshot is the common case. Avoid allocating
                 // two iterator state machines and boxing list enumerators per minute.
                 if (values.Count == 1 && values[0].Value.Upload == row.Upload && values[0].Value.Download == row.Download)
