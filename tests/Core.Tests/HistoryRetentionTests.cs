@@ -174,6 +174,7 @@ public sealed class HistoryRetentionTests : IDisposable
     {
         public long Milliseconds;
         public int FirstCommitMs;
+        public CancellationTokenSource? CancelOnRecheck;
         public readonly TaskCompletionSource Observed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public override long TimestampFrequency => 1000;
         public override long GetTimestamp()
@@ -181,7 +182,9 @@ public sealed class HistoryRetentionTests : IDisposable
             // Start the first commit before time zero and complete it at zero.
             // A positive timestamp means maintenance is checking the window.
             var now = Volatile.Read(ref Milliseconds) - Interlocked.Exchange(ref FirstCommitMs, 0);
-            if (now > 0) Observed.TrySetResult();
+            // Cancel in the wait loop on its first recheck. Scheduling the
+            // test continuation can take longer than the bounded wait on CI.
+            if (now > 0 && !Observed.TrySetResult()) CancelOnRecheck?.Cancel();
             return now;
         }
     }
@@ -207,12 +210,13 @@ public sealed class HistoryRetentionTests : IDisposable
             ledger.Accept(Reading(0));
             Sql($"INSERT INTO scope_minutes VALUES({Today.AddDays(-2).UtcTicks},1,1,0,0,1)");
             Volatile.Write(ref clock.Milliseconds, ageMs);
-            var cleanup = Task.Run(() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token,
-                committed: _ => Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"))));
+            if (cancel) clock.CancelOnRecheck = pause;
+            var cleanup = Task.Factory.StartNew(() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token,
+                committed: _ => Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"))),
+                CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
             if (cancel)
             {
-                pause.Cancel();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cleanup);
                 Assert.Equal(Today.AddDays(-2).UtcTicks, Sql("SELECT start_ticks FROM scope_minutes"));
             }
@@ -330,16 +334,16 @@ public sealed class HistoryRetentionTests : IDisposable
             ledger.Accept(Sample(0));
             Sql($"INSERT INTO scope_minutes VALUES({Today.AddDays(-2).UtcTicks},1,1,0,0,1)");
             long during = 0;
-            var cleanup = Task.Run(() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token,
+            if (outcome == "cancel") clock.CancelOnRecheck = pause;
+            var cleanup = Task.Factory.StartNew(() => cleaner.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token,
                 committed: _ =>
                 {
                     during = WriterPragma(ledger, "cache_size");
                     Volatile.Write(ref clock.Milliseconds, 850);
-                }));
+                }), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
             if (outcome == "cancel")
             {
-                pause.Cancel();
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cleanup);
             }
             else
