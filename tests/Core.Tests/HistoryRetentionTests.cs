@@ -153,6 +153,43 @@ public sealed class HistoryRetentionTests : IDisposable
     }
 
     [Theory]
+    [InlineData("complete")]
+    [InlineData("cancel")]
+    [InlineData("failure")]
+    public void CleanupOwnsCheckpointWorkOnlyUntilItExits(string outcome)
+    {
+        using var ledger = new Ledger(PathOf());
+        ledger.SeedDemo(Today);
+        var writer = (SqliteConnection)typeof(Ledger).GetField("connection",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(ledger)!;
+        using var command = writer.CreateCommand();
+        long Pragma(string sql)
+        {
+            command.CommandText = "PRAGMA " + sql;
+            return (long)command.ExecuteScalar()!;
+        }
+        Assert.Equal(37L, Pragma("wal_autocheckpoint=37"));
+        using var stop = new CancellationTokenSource();
+        var committed = 0;
+        void Run() => ledger.Retention.Run(new(true, 0, 1), Today, Zone, stop.Token, day =>
+        {
+            committed++;
+            Assert.Equal(0L, Pragma("wal_autocheckpoint"));
+            Assert.Equal(2L, Pragma("synchronous"));
+            if (outcome == "cancel") stop.Cancel();
+            if (outcome == "failure") throw new IOException("Synthetic progress failure");
+        });
+        if (outcome == "cancel") Assert.Throws<OperationCanceledException>(Run);
+        else if (outcome == "failure") Assert.Throws<IOException>(Run);
+        else Run();
+        Assert.True(committed > 0);
+        Assert.Equal(37L, Pragma("wal_autocheckpoint"));
+        Assert.Equal(5000L, Pragma("busy_timeout"));
+        Assert.Equal(2L, Pragma("synchronous"));
+        Assert.Equal("ok", Sql("PRAGMA integrity_check"));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void ScopedCleanupCoversProbesAndDictionaryAndPreservesBatchContinuity(bool compact)

@@ -147,12 +147,15 @@ internal static class ConcurrentHistory
                 .Select(w => w.Ms).ToList();
             if (extended && duringCleanup.Count == 0) throw new Exception("No writes observed in cleanup window");
             var tail = duringCleanup.Count == 0 ? "n/a" : $"{Quantile(duringCleanup, 95):F2}/{duringCleanup.Max():F2}";
+            var afterCleanup = writes.Where(w => w.Start >= cleanupEnd).Select(w => w.Ms).ToList();
+            var afterMax = afterCleanup.Count == 0 ? "n/a" : afterCleanup.Max().ToString("F2");
             Console.WriteLine($"PASS: concurrent {name}, {days} dates, {cleaned}, first HTTP {cold.Elapsed.TotalMilliseconds:F1} ms, " +
                 $"pre-clean query p50/p95 {Quantile(reads, 50):F1}/{Quantile(reads, 95):F1} ms, " +
                 $"{writes.Count} writes p50/p95/max {Quantile(latencies, 50):F2}/{Quantile(latencies, 95):F2}/{latencies.Max():F2} ms, " +
                 $"commits during {overlap}/{totalReads - 2} HTTP reads, {cleanupReads} reads across cleanup, " +
                 $"{duringCleanup.Count} cleanup window writes p95/max {tail} ms, " +
-                $"window {Stopwatch.GetElapsedTime(cleanupStart, cleanupEnd).TotalMilliseconds:F1} ms{memory}");
+                $"window {Stopwatch.GetElapsedTime(cleanupStart, cleanupEnd).TotalMilliseconds:F1} ms, " +
+                $"{afterCleanup.Count} post-clean writes max {afterMax} ms{memory}");
 
             if (extended && process is not null)
             {

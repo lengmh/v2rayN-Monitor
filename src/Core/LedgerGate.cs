@@ -7,20 +7,21 @@ namespace V2rayNMonitor.Core;
 internal sealed class LedgerGate
 {
     private int waiting;
-    private readonly string? walPath;
+    internal string? WalPath { get; }
     internal object Readers { get; } = new();
+    internal object Maintenance { get; } = new();
 
     internal LedgerGate(SqliteConnection writer)
     {
         using var mode = writer.CreateCommand();
         mode.CommandText = "PRAGMA journal_mode;";
-        if (mode.ExecuteScalar() is "wal") walPath = writer.DataSource;
+        if (mode.ExecuteScalar() is "wal") WalPath = writer.DataSource;
     }
 
     // Serialize large HTTP copies with each other. For in-memory or rollback
     // journal ledgers keep using the original connection and its monitor.
     internal (object Sync, string? Path) Read(bool independent) =>
-        independent && walPath is not null ? (Readers, walPath) : (this, null);
+        independent && WalPath is not null ? (Readers, WalPath) : (this, null);
 
     internal Collection Collect()
     {

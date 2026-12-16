@@ -58,12 +58,41 @@ public sealed class HistoryRetention
     public HistoryCleanup Run(HistoryPolicy policy, DateTimeOffset now, TimeZoneInfo zone,
         CancellationToken cancellationToken = default, Action<DateOnly>? committed = null)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        var plan = Preview(policy, now, zone);
+        // Retention instances share one writer and its connection-local auto-checkpoint setting.
+        lock (gate.Maintenance)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var plan = Preview(policy, now, zone);
+            if (!policy.Enabled || !plan.WouldDelete && !(plan.Usage.Incremental && plan.Usage.FreeBytes > 0))
+                return new(plan.Usage, plan.Usage, 0, null);
+            using var wal = gate.WalPath is { } path ? LedgerGate.OpenConnection(path, writable: true) : null;
+            long original = 0;
+            if (wal is not null)
+            {
+                using var command = wal.CreateCommand();
+                command.CommandText = "PRAGMA busy_timeout=0; PRAGMA journal_mode;";
+                command.ExecuteNonQuery();
+                lock (gate)
+                {
+                    original = Scalar("PRAGMA wal_autocheckpoint")!.Value;
+                    Execute("PRAGMA wal_autocheckpoint=0");
+                }
+            }
+            try { return Clean(policy, plan, zone, cancellationToken, committed, wal); }
+            finally
+            {
+                if (wal is not null)
+                    lock (gate) Execute($"PRAGMA wal_autocheckpoint={original}");
+            }
+        }
+    }
+
+    private HistoryCleanup Clean(HistoryPolicy policy, HistoryPreview plan, TimeZoneInfo zone,
+        CancellationToken cancellationToken, Action<DateOnly>? committed, SqliteConnection? wal)
+    {
         var usage = plan.Usage;
         DateOnly? through = null;
         var days = 0;
-        if (!policy.Enabled) return new(usage, usage, 0, null);
         bool indexed = false;
         if (display?.Compact == true)
         {
@@ -111,6 +140,7 @@ public sealed class HistoryRetention
                 days++;
             }
             committed?.Invoke(through.Value);
+            Checkpoint(wal, cancellationToken);
         }
 
         // Only move pages on incremental ledgers. Bound the work per pass,
@@ -128,24 +158,44 @@ public sealed class HistoryRetention
                 if (usage.FreeBytes >= before) break;
                 reclaimed = true;
             }
+            Checkpoint(wal, cancellationToken);
         }
-        if (days > 0 || reclaimed)
-        {
-            lock (gate)
-            {
-                gate.YieldToCollectors(cancellationToken);
-                // TRUNCATE returns busy immediately while readers pin an older snapshot.
-                // Keep their WAL and restore the collector's normal busy handling.
-                var timeout = Scalar("PRAGMA busy_timeout")!.Value;
-                try
-                {
-                    Execute("PRAGMA busy_timeout=0");
-                    Execute("PRAGMA wal_checkpoint(TRUNCATE)");
-                }
-                finally { Execute($"PRAGMA busy_timeout={timeout}"); }
-            }
-        }
+        if (days > 0 || reclaimed) Checkpoint(wal, cancellationToken, finish: true);
         return new(plan.Usage, usage, days, through);
+    }
+
+    // PASSIVE copies available WAL pages without taking the writer lock. A reader
+    // may still pin a large cleanup backlog. Give it a bounded chance to finish
+    // before re-enabling auto-checkpoint on the collector. Never chase new writes.
+    private static void Checkpoint(SqliteConnection? wal, CancellationToken token, bool finish = false)
+    {
+        if (wal is null) return;
+        using var command = wal.CreateCommand();
+        command.CommandText = "PRAGMA wal_checkpoint(PASSIVE)";
+        var start = Environment.TickCount64;
+        long? target = null;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            long frames, copied;
+            using (var result = command.ExecuteReader())
+            {
+                if (!result.Read() || !finish || result.GetInt64(0) != 0) return;
+                frames = result.GetInt64(1);
+                copied = result.GetInt64(2);
+            }
+            if (frames < 0) return;
+            if (copied == frames)
+            {
+                // No pending backfill. Skip truncation if another reader or writer is active.
+                command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+                command.ExecuteNonQuery();
+                return;
+            }
+            target ??= frames;
+            if (frames < target || target - copied < 32 || Environment.TickCount64 - start >= 1000) return;
+            token.WaitHandle.WaitOne(25);
+        }
     }
 
     private HistoryUsage Usage(HistoryPolicy policy)
