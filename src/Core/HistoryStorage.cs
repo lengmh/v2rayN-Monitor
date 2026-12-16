@@ -2,7 +2,11 @@ using Microsoft.Data.Sqlite;
 
 namespace V2rayNMonitor.Core;
 
-public sealed record StorageCopyResult(bool Compact, long Rows, long DistinctSnapshots, long SourceBytes, long OutputBytes);
+public sealed record StorageCopyResult(bool Compact, long Rows, long DistinctSnapshots, long SourceBytes, long OutputBytes)
+{
+    public long SourceUsedBytes { get; init; }
+    public bool Published { get; init; }
+}
 
 public static partial class ScopeLedgerMigration
 {
@@ -10,8 +14,12 @@ public static partial class ScopeLedgerMigration
 
     // The source always remains the rollback copy. Publish only a new, verified
     // file. Never rename a running ledger or replace an old backup.
-    public static StorageCopyResult CreateStorageCopy(string historyPath, string outputPath, bool compact)
+    public static StorageCopyResult CreateStorageCopy(string historyPath, string outputPath, bool compact) =>
+        CreateStorageCopy(historyPath, outputPath, compact, onlyIfSmaller: false);
+
+    public static StorageCopyResult CreateStorageCopy(string historyPath, string outputPath, bool compact, bool onlyIfSmaller)
     {
+        if (onlyIfSmaller && !compact) throw new ArgumentException("Size guard applies only to compaction.");
         var history = CheckedPath(historyPath);
         ArgumentException.ThrowIfNullOrWhiteSpace(outputPath);
         var output = Path.GetFullPath(outputPath);
@@ -25,7 +33,9 @@ public static partial class ScopeLedgerMigration
         CheckOutput();
         using var source = Open(history, SqliteOpenMode.ReadOnly);
         var summaries = ValidateStorage(source, !compact);
-        long bytes = Scalar(source, null, "PRAGMA page_count") * Scalar(source, null, "PRAGMA page_size");
+        var pageSize = Scalar(source, null, "PRAGMA page_size");
+        long bytes = Scalar(source, null, "PRAGMA page_count") * pageSize;
+        var used = bytes - Scalar(source, null, "PRAGMA freelist_count") * pageSize;
         var temp = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
@@ -81,8 +91,11 @@ public static partial class ScopeLedgerMigration
             }
             CheckOutput();
             var actual = new FileInfo(temp).Length;
-            File.Move(temp, output);
-            return new(compact, rows, distinct, bytes, actual);
+            // Compare the entire vacuumed copy (including its reference index)
+            // with occupied source pages. Free pages are reusable, not savings.
+            var publish = !onlyIfSmaller || actual < used;
+            if (publish) File.Move(temp, output);
+            return new(compact, rows, distinct, bytes, actual) { SourceUsedBytes = used, Published = publish };
         }
         finally
         {

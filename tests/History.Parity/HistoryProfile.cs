@@ -53,6 +53,15 @@ internal static class HistoryProfile
                     Console.WriteLine(server.RustHistory is { Failures: 0 } active ? active.Reads : -1);
                     continue;
                 }
+                if (action == "launch" && server.RustHistory is { Starts: 1 } readerStats)
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(new
+                    {
+                        prepared = readerStats.Prepared, verify = readerStats.VerifyMs, launch = readerStats.LaunchMs,
+                        firstExchange = readerStats.FirstExchangeMs
+                    }));
+                    continue;
+                }
                 await PendingWork(server.Scopes!).WaitAsync(TimeSpan.FromMinutes(2));
                 if (action is "clear" or "dirty")
                     Invalidate(path, action == "clear");

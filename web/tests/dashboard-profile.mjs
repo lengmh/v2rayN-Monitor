@@ -10,6 +10,8 @@ import { chromium } from '@playwright/test';
 const rounds = Number(process.argv[2] ?? 20);
 assert(Number.isSafeInteger(rounds) && rounds > 0);
 const summary = process.argv[4] === '--summary';
+const compareLaunch = process.argv[4] === '--compare-launch';
+if (compareLaunch) assert(process.argv[3], 'Launch comparison requires the reader');
 const browser = await chromium.launch({ executablePath: process.argv[5] || process.env.CHROMIUM_PATH || undefined });
 const reader = process.argv[3];
 const server = spawn('dotnet', ['tests/History.Parity/bin/Release/net10.0/History.Parity.dll', ...(reader ? [reader] : []), '--dashboard-profile'],
@@ -24,16 +26,17 @@ async function command(action) {
   return value;
 }
 
-async function openDashboard() {
+async function openDashboard(cold) {
   const url = await command('open');
   assert(url.startsWith('http://127.0.0.1:') && url.includes('/#'), 'Invalid test session');
   const page = await browser.newPage({ timezoneId: 'Asia/Shanghai', viewport: { width: 1440, height: 1100 }, reducedMotion: 'reduce' });
   await page.clock.setFixedTime(new Date('2025-12-31T05:00:00Z'));
-  await page.addInitScript(() => {
+  await page.addInitScript(skipPreparation => {
     window.requests = [];
     window.started = 0;
     const request = window.fetch.bind(window);
     window.fetch = async (...args) => {
+      if (skipPreparation && typeof args[0] === 'string') args[0] = args[0].replace('&prepareFilter=1', '');
       const path = String(args[0]).split('?')[0], at = performance.now();
       const result = await request(...args);
       window.requests.push({ path, at, ms: performance.now() - at });
@@ -47,7 +50,7 @@ async function openDashboard() {
       busy = false;
       requestAnimationFrame(() => requestAnimationFrame(() => { window.elapsed = performance.now() - window.started; }));
     }).observe(document, { attributes: true, attributeFilter: ['aria-busy'], subtree: true });
-  });
+  }, cold);
   await page.goto(url, { waitUntil: 'domcontentloaded' });
   return page;
 }
@@ -84,15 +87,20 @@ async function measure(useReader) {
     for (const op of ['empty', 'reopen', 'refresh', 'resume', 'select', 'selectedRefresh', 'next']) {
       if (op === 'empty' || op === 'reopen') {
         await page?.close();
-        page = await openDashboard();
+        page = await openDashboard(useReader === 'cold');
       } else await act(page, op);
       await page.waitForFunction(() => window.elapsed > 0, null, { timeout: 30000 });
-      const { ms, text, requests } = await page.evaluate(() => ({
-        ms: window.elapsed, requests: window.requests,
+      const { ms, started, text, requests } = await page.evaluate(() => ({
+        ms: window.elapsed, started: window.started, requests: window.requests,
         text: ['page-label', 'records', 'chart', 'ranking', 'summary'].map(id => document.getElementById(id).innerText).join('|')
       }));
       const history = requests.filter(r => r.path === '/api/history');
       assert.equal(history.length, 1, op);
+      if (op === 'select') {
+        result.selectHttp = history[0].ms;
+        result.selectAfterHeaders = ms - (history[0].at - started) - history[0].ms;
+        assert(result.selectAfterHeaders >= 0, 'Selection finished before the history response');
+      }
       if (op === 'empty') {
         for (const key of ['session', 'settings', 'status', 'nodes', 'history'])
           result[key] = requests.find(r => r.path === '/api/' + key).ms;
@@ -106,14 +114,19 @@ async function measure(useReader) {
       result[op] = ms;
       await command('wait');
     }
-    if (useReader) assert.equal(await command('reads'), '3', 'Expected Rust on selection, filtered refresh and pagination');
+    if (useReader) {
+      assert.equal(await command('reads'), '3', 'Expected Rust on selection, filtered refresh and pagination');
+      const { prepared, ...timing } = JSON.parse(await command('launch'));
+      assert.equal(prepared, useReader !== 'cold', 'Unexpected reader preparation');
+      Object.assign(result, timing);
+    }
     return result;
   } finally { await page?.close(); }
 }
 
 try {
   await command();
-  const modes = reader ? [false, true] : [false];
+  const modes = compareLaunch ? ['cold', true] : reader ? [false, true] : [false];
   const results = new Map(modes.map(mode => [mode, []]));
   for (let i = 0; i <= rounds; i++) {
     for (const mode of modes) {
@@ -133,7 +146,8 @@ try {
       const data = timings.map(t => t.operation + ' ' + t.p50 + '/' + t.p95).join(', ');
       console.log('PASS: dashboard ' + (mode ? 'rust' : 'default') + ', ' + rounds + ' rounds, p50/p95 ms, ' + data);
     } else {
-      console.log('Synthetic Chromium, ' + (mode ? 'Rust opt-in' : 'default') + ', ' + rounds + ' rounds, milliseconds');
+      const label = mode === 'cold' ? 'Rust on first filter' : mode ? 'Rust prepared' : 'default';
+      console.log('Synthetic Chromium, ' + label + ', ' + rounds + ' rounds, milliseconds');
       console.table(timings);
     }
   }

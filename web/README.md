@@ -4,10 +4,10 @@ Vanilla TypeScript + Vite。生产资源随宿主分发，不依赖 CDN、第三
 
 ## 构建与测试
 
-需要 Node.js 24。
+需要 Node.js 24.15.0 或更高的 24.x 版本，推荐使用 [.nvmrc](.nvmrc) 指定的版本。TypeScript 编译器依赖当前平台的可选包，安装时请保留可选依赖。
 
 ```sh
-npm ci
+npm ci --include=optional
 npm test
 npm run build
 npx playwright install --with-deps chromium

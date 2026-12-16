@@ -1222,7 +1222,8 @@ async function refresh(force = false, auxiliary = false): Promise<void> {
       put('refresh-note', `已更新 ${timestamp(new Date().toISOString(), settings.timeZoneId).split(' ').at(-1)} · 对照按操作刷新`);
       return;
     }
-    const history = await api<HistoryResult | ProviderHistory>(`${statisticsSource ? '/api/provider/history' : '/api/history'}?${query(false, !statisticsSource)}`, { signal: controller.signal });
+    const prepare = !statisticsSource && !probeView() && !hasResult && page === 0 ? '&prepareFilter=1' : '';
+    const history = await api<HistoryResult | ProviderHistory>(`${statisticsSource ? '/api/provider/history' : '/api/history'}?${query(false, !statisticsSource)}${prepare}`, { signal: controller.signal });
     if (controller.signal.aborted || refreshController !== controller) return;
     // Retention can remove the entire page between requests. Re-read the
     // first page once, retaining the interval and filters.

@@ -224,8 +224,24 @@ public sealed partial class MonitorServer : IAsyncDisposable
             return Scopes is null ? Ledger.GetNodes() :
                 Scopes.GetDisplayNodes(basis, request.HttpContext.RequestAborted);
         });
-        app.MapGet("/api/history", (HttpRequest request) =>
-            QueryHistoryAsync(ParseQuery(request), RequestedBasis(request), request.HttpContext.RequestAborted));
+        app.MapGet("/api/history", async (HttpRequest request) =>
+        {
+            var query = ParseQuery(request);
+            var basis = RequestedBasis(request);
+            var result = await QueryHistoryAsync(query, basis, request.HttpContext.RequestAborted);
+            if (RustHistory is { } reader && request.Query["prepareFilter"] == "1" &&
+                result.RecordCount > 0 && query is { NodeKey: null, NodeName: null } && query.Start.UtcDateTime.Year >= 2007 &&
+                Scopes!.UsesSummaryBuilder(ToScopeQuery(query, basis)))
+            {
+                var response = request.HttpContext.Response;
+                response.OnCompleted(() =>
+                {
+                    if (response.StatusCode == 200 && !Stopping.IsCancellationRequested) reader.PrepareOnce();
+                    return Task.CompletedTask;
+                });
+            }
+            return result;
+        });
         app.MapGet("/api/scope-history", (HttpRequest request) =>
         {
             if (Scopes is null) throw new ArgumentException("当前实例未显式启用多范围账本。");

@@ -29,13 +29,41 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
     private Process? worker;
     private Timer? idle;
     private long lastUse, sequence;
-    private bool disposed;
+    private bool disposed, attemptedPreparation;
     internal long Reads { get; private set; }
     internal long Failures { get; private set; }
     internal long Starts { get; private set; }
+    internal bool Prepared { get; private set; }
+    internal double VerifyMs { get; private set; }
+    internal double LaunchMs { get; private set; }
+    internal double FirstExchangeMs { get; private set; }
     internal bool Busy => gate.CurrentCount == 0;
     internal bool Running => Volatile.Read(ref worker) is not null;
     internal int? WorkerId => worker?.Id;
+
+    // After an authenticated dashboard has received a populated summary, hide
+    // the first launch cost in the user's reading time. Never send a speculative
+    // query, restart after idle or prolong the idle lease on dashboard polling.
+    internal void PrepareOnce()
+    {
+        if (!gate.Wait(0)) return;
+        try
+        {
+            if (disposed || attemptedPreparation || Starts != 0) return;
+            attemptedPreparation = true;
+            worker = Start();
+            Prepared = true;
+            RenewIdle();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or
+            Win32Exception or InvalidOperationException)
+        {
+            // The summary is already complete. A real request still verifies
+            // the executable and uses the regular fallback if necessary.
+            Reset();
+        }
+        finally { gate.Release(); }
+    }
 
     // Keep a single in-flight request. Concurrent reads take the existing C# path
     // immediately, without queuing behind a large query or creating more processes.
@@ -59,6 +87,7 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
             deadline.CancelAfter(options.Timeout);
             var child = worker ??= Start();
             Reply? reply;
+            var exchange = Stopwatch.GetTimestamp();
             // Anonymous pipes on Windows can be blocked in a synchronous read.
             // Terminate only this child, even when a cancellation races the last byte.
             using (deadline.Token.Register(() => Kill(child)))
@@ -66,6 +95,7 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
             deadline.Token.ThrowIfCancellationRequested();
             if (reply is null || reply.Id != id || !Matches(reply.History, query))
                 throw new InvalidDataException("Unexpected history reply.");
+            if (Reads == 0) FirstExchangeMs = Stopwatch.GetElapsedTime(exchange).TotalMilliseconds;
             Reads++;
             return reply.History;
         }
@@ -79,12 +109,7 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
         }
         finally
         {
-            if (worker is not null)
-            {
-                lastUse = Stopwatch.GetTimestamp();
-                idle ??= new Timer(state => _ = ReleaseIdleAsync());
-                ArmIdle(options.Idle);
-            }
+            if (worker is not null) RenewIdle();
             gate.Release();
         }
     }
@@ -103,9 +128,12 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
     private Process Start()
     {
         // Keep the checked file open without write/delete sharing through CreateProcess.
+        var started = Stopwatch.GetTimestamp();
         using var file = File.Open(options.Executable, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (!string.Equals(Convert.ToHexString(SHA256.HashData(file)), options.Sha256, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Unexpected history reader.");
+        VerifyMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        started = Stopwatch.GetTimestamp();
         var child = Process.Start(new ProcessStartInfo(options.Executable)
         {
             WorkingDirectory = Path.GetDirectoryName(options.Executable)!,
@@ -113,6 +141,7 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false)
         }) ?? throw new InvalidOperationException("History reader did not start.");
+        LaunchMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         Starts++;
         // Drain without retaining database paths, names or error text.
         _ = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
@@ -134,6 +163,13 @@ internal sealed class RustHistoryReader(RustHistoryOptions options, string datab
         var response = new byte[size];
         await output.ReadExactlyAsync(response, token);
         return JsonSerializer.Deserialize<Reply>(response, Wire);
+    }
+
+    private void RenewIdle()
+    {
+        lastUse = Stopwatch.GetTimestamp();
+        idle ??= new Timer(state => _ = ReleaseIdleAsync());
+        ArmIdle(options.Idle);
     }
 
     // Timer truncates fractions of a millisecond. Rounding up avoids rearming

@@ -38,13 +38,44 @@ function Save-Measurements([string]$Line) {
 }
 
 $stage = 'build'
+$oldTls = $env:NODE_TLS_REJECT_UNAUTHORIZED
 $work = [IO.Directory]::CreateTempSubdirectory('monitor-check-')
 Push-Location -LiteralPath $work.FullName
 try {
     # Leave the checkout, its web dependencies and any existing publish output alone.
     git -C $repo archive --format=zip --output="$($work.FullName)/source.zip" $revision
     Expand-Archive -LiteralPath source.zip -DestinationPath .
-    npm.cmd --prefix web ci --no-audit --no-fund
+    $stage = 'web dependencies'
+    $env:NODE_TLS_REJECT_UNAUTHORIZED = '1'
+    $recommended = (Get-Content -LiteralPath web/.nvmrc -Raw).Trim()
+    $nodeVersion = [version](node -p 'process.versions.node')
+    if ($nodeVersion.Major -ne 24 -or $nodeVersion -lt [version]'24.15.0') {
+        Write-Warning "Use Node.js $recommended for this checkout. Current Node.js is $nodeVersion."
+    }
+    $architecture = node -p 'process.arch'
+    if ($architecture -ne 'x64') { throw "This Windows test requires native x64 Node.js. Found $architecture." }
+    $package = 'node_modules/@typescript/typescript-win32-x64'
+    $lock = (Get-Content -LiteralPath web/package-lock.json -Raw | ConvertFrom-Json -AsHashtable).packages
+    if (-not $lock[$package] -or $lock[$package].integrity -notmatch '^sha512-' -or
+        $lock[$package].version -ne $lock['node_modules/typescript'].version) {
+        throw 'Missing or inconsistent Windows TypeScript package in the committed lockfile.'
+    }
+    # npm can complete successfully after skipping a failed optional download.
+    # Keep npm's lockfile integrity checks and retry only in disposable storage.
+    $ciArgs = @('--prefix', 'web', 'ci', '--include=optional', '--strict-ssl=true', '--no-audit', '--no-fund')
+    npm.cmd @ciArgs
+    $compiler = "web/$package/lib/tsc.exe"
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        Write-Warning 'Native TypeScript compiler missing. Retrying once with a fresh npm cache.'
+        $cache = Join-Path $work.FullName 'npm-retry'
+        npm.cmd cache add "@typescript/typescript-win32-x64@$($lock[$package].version)" --cache $cache --strict-ssl=true
+        npm.cmd @ciArgs --prefer-offline --cache $cache
+    }
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf) -or
+        (Get-Content -LiteralPath "web/$package/package.json" -Raw | ConvertFrom-Json).version -ne $lock[$package].version) {
+        throw "Cannot restore locked @typescript/typescript-win32-x64 $($lock[$package].version). Check npm registry access."
+    }
+    $stage = 'build'
     npm.cmd --prefix web run build
     cargo build --locked --release --manifest-path rust/history/Cargo.toml --target-dir target
     $reader = (Resolve-Path target/release/monitor-history.exe).Path
@@ -75,6 +106,13 @@ try {
         # Four concurrent histories and three live cancellation/restart checks.
         if ($summary.Count -ne $before + 7) { throw "Incomplete load round $i." }
     }
+    if ($Extended) {
+        $stage = 'one-second collection cadence'
+        $before = $summary.Count
+        dotnet run --no-build --project tests/History.Parity -c Release -- $reader --paced |
+            ForEach-Object { Save-Measurements $_ }
+        if ($summary.Count -ne $before + 1) { throw 'Missing one-second collection control.' }
+    }
     $stage = 'recovery and capacity'
     Write-Host "Checking crash recovery, occupied bytes and rolling retention ($replay)..."
     $before = $summary.Count
@@ -91,6 +129,7 @@ catch {
     throw
 }
 finally {
+    $env:NODE_TLS_REJECT_UNAUTHORIZED = $oldTls
     Pop-Location
     Remove-Item -LiteralPath $work.FullName -Recurse -Force
 }

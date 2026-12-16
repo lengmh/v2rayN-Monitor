@@ -103,6 +103,33 @@ public sealed class HistoryRetentionTests : IDisposable
     }
 
     [Fact]
+    public void OptionalSizeGuardCountsTheDictionaryAndExcludesFreeSourcePages()
+    {
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        Sql("CREATE TABLE padding (data BLOB); INSERT INTO padding VALUES(zeroblob(524288)); DROP TABLE padding;");
+        var smaller = PathOf("smaller.db");
+        var skipped = ScopeLedgerMigration.CreateStorageCopy(PathOf(), smaller, true, onlyIfSmaller: true);
+        Assert.True(skipped.SourceBytes > skipped.OutputBytes);
+        Assert.True(skipped.OutputBytes >= skipped.SourceUsedBytes);
+        Assert.False(skipped.Published);
+        Assert.False(File.Exists(smaller));
+        Assert.Empty(root.GetFiles("smaller.db*"));
+        Assert.Throws<ArgumentException>(() => ScopeLedgerMigration.CreateStorageCopy(PathOf(), smaller, false, true));
+        Assert.True(ScopeLedgerMigration.CreateStorageCopy(PathOf(), PathOf("explicit.db"), true).Published);
+
+        Sql("""
+            WITH RECURSIVE t(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM t WHERE n<1500)
+            INSERT INTO ui_display_records SELECT 'synthetic',0,n,n+1,
+                json_object('OriginalName','Repeated synthetic display label','Rate','1.25'),1,2 FROM t;
+            """);
+        var report = ScopeLedgerMigration.CreateStorageCopy(PathOf(), smaller, true, onlyIfSmaller: true);
+        Assert.True(report.Published);
+        Assert.True(report.OutputBytes < report.SourceUsedBytes);
+        Assert.Equal(1500L, Sql("SELECT count(*) FROM ui_display_records", smaller));
+        Assert.Equal(1500L, Sql("SELECT count(*) FROM ui_display_records"));
+    }
+
+    [Fact]
     public void SmallDaysShareACheckpointAndRemainSeparateCommits()
     {
         using var ledger = new Ledger(PathOf());

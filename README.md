@@ -69,11 +69,11 @@ v0.2.0 已按以下三档提供独立下载包，包名标明版本号与档位�
 
 ## 开发与测试
 
-需要 .NET 10 SDK、Node.js 24 和 Python 3：
+需要 .NET 10 SDK、Node.js 24（至少 24.15.0，推荐版本见 [web/.nvmrc](web/.nvmrc)）和 Python 3。
 
 ```powershell
 cd web
-npm ci
+npm ci --include=optional
 npm test
 npm run build
 cd ..

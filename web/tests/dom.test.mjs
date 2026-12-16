@@ -555,6 +555,7 @@ test('local details request nonzero rows while export retains its raw query', as
         { ...history.records[0], upload: '0', download: '0' }, ...history.records] })
   });
   assert.equal(calls.find(c => c.path === '/api/history').query.get('nonZeroRecords'), 'true');
+  assert.equal(calls.find(c => c.path === '/api/history').query.get('prepareFilter'), '1');
   assert.equal(get('records').rows.length, 1);
   assert.equal(get('record-count').textContent, '1 条非零记录');
   assert.equal(get('next-page').disabled, true);

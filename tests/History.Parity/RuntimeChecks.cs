@@ -96,6 +96,23 @@ internal static class RuntimeChecks
                 expected[History] = fresh;
             }
             if (!probes) continue;
+            await using (var server = await Open(options with { Idle = TimeSpan.FromMilliseconds(600) }))
+            {
+                using var client = await Login(server);
+                var reader = server.RustHistory!;
+                const string prepare = Month + "&prepareFilter=1";
+                // The preceding scenario committed a gap after the original baseline.
+                var current = await client.GetStringAsync(Month);
+                Check(reader.Starts == 0 && await client.GetStringAsync(prepare) == current, "Preparing changed the summary");
+                await WaitUntil(() => reader.Prepared && !reader.Busy);
+                Check(reader is { Starts: 1, Reads: 0, Failures: 0 }, "Preparation issued a query");
+                Check(await client.GetStringAsync(History) == expected[History] && reader is { Starts: 1, Reads: 1 },
+                    "Prepared worker was not reused");
+                await WaitUntil(() => !reader.Running && !reader.Busy);
+                Check(await client.GetStringAsync(prepare) == current, "Reopening changed the summary");
+                reader.PrepareOnce();
+                Check(reader is { Starts: 1, Running: false }, "Polling renewed an expired preparation");
+            }
             // Exercise repeated one-shot timers with a fractional millisecond
             // remainder. An early callback must not lose its rearmed wake.
             await using (var server = await Open(options with { Idle = TimeSpan.FromMilliseconds(150.8) }))
@@ -114,6 +131,8 @@ internal static class RuntimeChecks
             {
                 await using var server = await Open(bad);
                 using var client = await Login(server);
+                server.RustHistory!.PrepareOnce();
+                Check(server.RustHistory is { Prepared: false, Starts: 0, Reads: 0 }, "Bad reader was prepared");
                 Check(await client.GetStringAsync(History) == expected[History] &&
                     server.RustHistory is { Starts: 0, Failures: 1 }, "Missing or mismatched reader was not bypassed");
             }
