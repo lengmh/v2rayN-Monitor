@@ -278,9 +278,7 @@ public sealed class HistoryRetentionTests : IDisposable
     [Theory]
     [InlineData("finish")]
     [InlineData("cancel")]
-    [InlineData("failure")]
-    [InlineData("custom")]
-    public async Task LiveDayCacheAndCheckpointRespectTheNextCollection(string outcome)
+    public async Task SmallDayKeepsCacheBudgetAndCheckpointRespectsNextCollection(string outcome)
     {
         using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
         // The fake clock must first be sampled at the checkpoint, not the vacuum.
@@ -293,7 +291,6 @@ public sealed class HistoryRetentionTests : IDisposable
         var worker = cleaner.RunCheckpointsAsync(shutdown.Token);
         try
         {
-            if (outcome == "custom") WriterPragma(ledger, "cache_size=-512; PRAGMA cache_size");
             var original = WriterPragma(ledger, "cache_size");
             ScopeBatch Sample(int n) => new("synthetic", "s", "g", Today.AddSeconds(n),
                 [new(new("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a"), n, 0)], []);
@@ -304,38 +301,83 @@ public sealed class HistoryRetentionTests : IDisposable
                 committed: _ =>
                 {
                     during = WriterPragma(ledger, "cache_size");
-                    if (outcome == "failure") throw new IOException("synthetic failure");
                     Volatile.Write(ref clock.Milliseconds, 850);
                 }));
-            if (outcome == "failure")
-                await Assert.ThrowsAsync<IOException>(() => cleanup);
+            await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (outcome == "cancel")
+            {
+                pause.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cleanup);
+            }
             else
             {
-                await clock.Observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                if (outcome == "cancel")
-                {
-                    pause.Cancel();
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cleanup);
-                }
-                else
-                {
-                    Assert.Equal("committed", ledger.Accept(Sample(1)).Status);
-                    var result = await cleanup.WaitAsync(TimeSpan.FromSeconds(10));
-                    Assert.True(result.WindowWait > TimeSpan.Zero);
-                    Assert.Equal(1, result.CheckpointCount);
-                    Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"));
-                }
+                Assert.Equal("committed", ledger.Accept(Sample(1)).Status);
+                var result = await cleanup.WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.True(result.WindowWait > TimeSpan.Zero);
+                Assert.Equal(1, result.CheckpointCount);
+                Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"));
             }
             Assert.Equal(original, WriterPragma(ledger, "cache_size"));
             Assert.Equal(2, WriterPragma(ledger, "synchronous"));
             Assert.Equal(0, WriterPragma(ledger, "wal_autocheckpoint"));
-            if (outcome == "custom") Assert.Equal(original, during);
-            else Assert.InRange(during, -16384, -8192);
+            Assert.Equal(original, during);
             Assert.Equal(0L, Sql($"SELECT count(*) FROM scope_minutes WHERE start_ticks<{Today.UtcTicks}"));
         }
         finally
         {
             pause.Cancel();
+            shutdown.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    [Theory]
+    [InlineData("finish")]
+    [InlineData("cancel")]
+    [InlineData("failure")]
+    [InlineData("custom")]
+    public async Task CacheExpandsOnlyAfterAnActualSpillAndRestoresAfterCleanup(string outcome)
+    {
+        using var ledger = new Ledger(PathOf(), includeDisplayMetadata: true);
+        var start = Today.UtcDateTime.Date.AddDays(-4).Ticks;
+        // Make only the first day dirty enough to overflow the default
+        // SQLite page cache. No wall-clock timings or external data.
+        Sql($"""
+            INSERT INTO nodes VALUES('node','synthetic','node','Synthetic');
+            INSERT INTO minutes SELECT {start}+value*864000000000,'node',7,11,0,1
+                FROM json_each('[0,1,2]');
+            CREATE TABLE synthetic_pressure(data BLOB);
+            CREATE TRIGGER spill_first_day AFTER DELETE ON minutes
+                WHEN OLD.start_ticks={start}
+                BEGIN INSERT INTO synthetic_pressure VALUES(zeroblob(4194304)); END;
+            """);
+        using var shutdown = new CancellationTokenSource();
+        using var pause = new CancellationTokenSource();
+        var worker = ledger.Retention.RunCheckpointsAsync(shutdown.Token);
+        try
+        {
+            if (outcome == "custom") WriterPragma(ledger, "cache_size=-512; PRAGMA cache_size");
+            var original = WriterPragma(ledger, "cache_size");
+            List<long> budgets = [];
+            void Run() => ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc, pause.Token, _ =>
+            {
+                budgets.Add(WriterPragma(ledger, "cache_size"));
+                if (budgets.Count != 2) return;
+                if (outcome == "failure") throw new IOException("synthetic failure");
+                if (outcome == "cancel") pause.Cancel();
+            });
+            if (outcome == "failure") Assert.Throws<IOException>(Run);
+            else if (outcome == "cancel") Assert.ThrowsAny<OperationCanceledException>(Run);
+            else Run();
+            Assert.Equal(outcome is "finish" or "custom" ? 3 : 2, budgets.Count);
+            Assert.Equal(original, budgets[0]);
+            Assert.All(budgets.Skip(1), value => Assert.Equal(outcome == "custom" ? original : -16384, value));
+            Assert.Equal(original, WriterPragma(ledger, "cache_size"));
+            Assert.Equal(2, WriterPragma(ledger, "synchronous"));
+            Assert.Equal(3L - budgets.Count, Sql("SELECT count(*) FROM minutes"));
+        }
+        finally
+        {
             shutdown.Cancel();
             await worker.WaitAsync(TimeSpan.FromSeconds(10));
         }

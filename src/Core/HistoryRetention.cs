@@ -145,31 +145,17 @@ public sealed class HistoryRetention
             // A live server already disabled native checkpoints. Preserve a lower
             // caller-specified threshold, and otherwise bound batches to 1000 frames.
             var threshold = original is > 0 and < 1000 ? original : 1000;
-            const int defaultCache = -2000; // Bundled SQLite, in KiB.
-            var raisedCache = false;
+            long? restoreCache = null;
             try
             {
-                // Deleting display rows and their index can evict the live
-                // minute/cursor pages and spill a dirty page more than once.
-                // Only borrow cache on the bundled default writer, never on
-                // offline copies or a connection with a custom cache budget.
-                if (wal is not null && plan.WouldDelete && display is not null)
-                    lock (gate)
-                    {
-                        if (gate.CheckpointWake is not null && Scalar("PRAGMA cache_size") == defaultCache)
-                        {
-                            Execute("PRAGMA cache_size=-16384");
-                            raisedCache = true;
-                        }
-                    }
-                return Clean(policy, plan, zone, cancellationToken, committed, wal, threshold);
+                return Clean(policy, plan, zone, cancellationToken, committed, wal, threshold, ref restoreCache);
             }
             finally
             {
                 if (wal is not null)
                     lock (gate)
                     {
-                        try { if (raisedCache) Execute($"PRAGMA cache_size={defaultCache}"); }
+                        try { if (restoreCache is long previous) Execute($"PRAGMA cache_size={previous}"); }
                         finally { Execute($"PRAGMA wal_autocheckpoint={original}"); }
                     }
             }
@@ -185,8 +171,16 @@ public sealed class HistoryRetention
         return copied >= 0 && frames >= copied ? (frames, copied) : null;
     }
 
+    private int? CacheSpills()
+    {
+        // SQLitePCLRaw exposes sqlite3_db_status but not this constant.
+        const int sqliteDbStatusCacheSpill = 12;
+        return SQLitePCL.raw.sqlite3_db_status(db.Handle, sqliteDbStatusCacheSpill, out var count, out _, 0)
+            == SQLitePCL.raw.SQLITE_OK && count >= 0 ? count : null;
+    }
+
     private HistoryCleanup Clean(HistoryPolicy policy, HistoryPreview plan, TimeZoneInfo zone,
-        CancellationToken cancellationToken, Action<DateOnly>? committed, SqliteConnection? wal, long threshold)
+        CancellationToken cancellationToken, Action<DateOnly>? committed, SqliteConnection? wal, long threshold, ref long? restoreCache)
     {
         var longest = default(DayCleanupTiming);
         var longestCommit = TimeSpan.Zero;
@@ -229,6 +223,10 @@ public sealed class HistoryRetention
         var usage = plan.Usage;
         DateOnly? through = null;
         var days = 0;
+        // Only the live writer can have hot collection pages to protect.
+        // Maintenance owns CheckpointWake for the duration of this run.
+        var watchSpills = display is not null && gate.CheckpointWake is not null;
+        var pressure = false;
         bool indexed = false;
         if (display?.Compact == true)
         {
@@ -255,6 +253,20 @@ public sealed class HistoryRetention
                     windowWait += Stopwatch.GetElapsedTime(planned);
                     continue;
                 }
+                // A small day needs no extra cache. Sample just the deletion
+                // under the writer gate. Only borrow space for a subsequent
+                // day after a confirmed spill with the bundled default budget.
+                if (watchSpills && pressure)
+                {
+                    watchSpills = false;
+                    var current = Scalar("PRAGMA cache_size");
+                    if (current == -2000)
+                    {
+                        restoreCache = current;
+                        Execute("PRAGMA cache_size=-16384");
+                    }
+                }
+                var before = watchSpills ? CacheSpills() : null;
                 using var tx = db.BeginTransaction();
                 var begun = Stopwatch.GetTimestamp();
                 var removed = DeleteRanges("", tx, cutoff);
@@ -287,6 +299,7 @@ public sealed class HistoryRetention
                 var committing = Stopwatch.GetTimestamp();
                 tx.Commit();
                 var completed = Stopwatch.GetTimestamp();
+                if (before.HasValue) pressure = CacheSpills() > before;
                 var commit = Stopwatch.GetElapsedTime(committing, completed);
                 if (commit > longestCommit) longestCommit = commit;
                 alreadyWaited = false;
