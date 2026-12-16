@@ -9,14 +9,29 @@ using V2rayNMonitor.Core;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args is [_, "--server-v1"]) { RuntimeChecks.BrokenReader(); return; }
-if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load"))
-    throw new ArgumentException("Expected --profile, --dashboard-profile, or path to monitor-history and optional --bench, --soak or --load");
+if (args is ["--crash-fixture"]) { RetentionReplay.Child(); return; }
+if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load" or "--resilience" or "--endurance"))
+    throw new ArgumentException("Expected --profile, --dashboard-profile, or reader and optional --bench, --soak, --load, --resilience or --endurance");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
 var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCulture);
 var checks = 0;
 try
 {
+    void CompareReopened(string path, ScopeLedger reference, ScopeQuery query)
+    {
+        using var reader = StartReader(binary, path);
+        Compare(reference, reader, query, 1);
+        Finish(reader);
+    }
+    if (args is [_, "--resilience" or "--endurance"])
+    {
+        var full = args[1] == "--endurance";
+        await RetentionReplay.CrashAsync(root.FullName, CompareReopened);
+        RetentionReplay.Capacity(root.FullName, full ? 2048 : 64, CompareReopened);
+        WriteReplay.Run(root.FullName, full, CompareReopened);
+        return;
+    }
     if (args is [_, "--load"])
     {
         await ConcurrentHistory.Run(root.FullName, binary, SeedWindow, extended: true);
@@ -99,12 +114,7 @@ try
     CheckSummaries(root.FullName, binary);
     CheckDictionary(root.FullName, binary);
     CheckPages(root.FullName, binary);
-    WriteReplay.Run(root.FullName, args.Length == 2 && args[1] == "--soak", (path, reference, query) =>
-    {
-        using var reader = StartReader(binary, path);
-        Compare(reference, reader, query, 1);
-        Finish(reader);
-    });
+    WriteReplay.Run(root.FullName, args.Length == 2 && args[1] == "--soak", CompareReopened);
     if (args.Length == 2 && args[1] == "--bench")
     {
         var path = Path.Combine(root.FullName, "synthetic-bench.db");

@@ -9,7 +9,8 @@ import { chromium } from '@playwright/test';
 
 const rounds = Number(process.argv[2] ?? 20);
 assert(Number.isSafeInteger(rounds) && rounds > 0);
-const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
+const summary = process.argv[4] === '--summary';
+const browser = await chromium.launch({ executablePath: process.argv[5] || process.env.CHROMIUM_PATH || undefined });
 const reader = process.argv[3];
 const server = spawn('dotnet', ['tests/History.Parity/bin/Release/net10.0/History.Parity.dll', ...(reader ? [reader] : []), '--dashboard-profile'],
   { stdio: ['pipe', 'pipe', 'inherit'] });
@@ -122,12 +123,19 @@ try {
     modes.reverse();
   }
   for (const [mode, samples] of results) {
-    console.log('Synthetic Chromium, ' + (mode ? 'Rust opt-in' : 'default') + ', ' + rounds + ' rounds, milliseconds');
-    console.table(Object.keys(samples[0]).map(operation => {
+    const timings = Object.keys(samples[0]).map(operation => {
       const times = samples.map(row => row[operation]).sort((a, b) => a - b);
+      assert(times.every(Number.isFinite), 'Missing timing for ' + operation);
       const quantile = fraction => times[Math.ceil(times.length * fraction) - 1].toFixed(1);
       return { operation, p50: quantile(0.50), p95: quantile(0.95) };
-    }));
+    });
+    if (summary) {
+      const data = timings.map(t => t.operation + ' ' + t.p50 + '/' + t.p95).join(', ');
+      console.log('PASS: dashboard ' + (mode ? 'rust' : 'default') + ', ' + rounds + ' rounds, p50/p95 ms, ' + data);
+    } else {
+      console.log('Synthetic Chromium, ' + (mode ? 'Rust opt-in' : 'default') + ', ' + rounds + ' rounds, milliseconds');
+      console.table(timings);
+    }
   }
 } finally {
   if (server.exitCode === null && server.signalCode === null) {
