@@ -301,7 +301,7 @@ public sealed partial class ScopeLedger
             return cmd;
         }
 
-        private static bool Eligible(ScopeQuery q)
+        internal static bool Eligible(ScopeQuery q)
         {
             if (q.Basis != "local_proxy" || q.TimeZoneId != Zone.Id || q.ScopeId is <= 0 || !q.NonZeroRecords ||
                 q.Page < 0 || q.PageSize is < 1 or > 50 || q.Start.Year is < 1992 or >= 9999 || q.End <= q.Start) return false;

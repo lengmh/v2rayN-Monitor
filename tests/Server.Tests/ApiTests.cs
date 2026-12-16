@@ -443,12 +443,10 @@ public sealed class ApiTests : IAsyncLifetime
         var at = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
-        var method = typeof(MonitorServer).GetMethod("QueryHistory",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var query = new V2rayNMonitor.Core.QuerySpec(at, at.AddDays(1), "UTC");
-        var error = Assert.Throws<System.Reflection.TargetInvocationException>(() =>
-            method.Invoke(server, [query, scopes ? "local_proxy" : "legacy_proxy", cancellation.Token]));
-        Assert.IsType<OperationCanceledException>(error.InnerException);
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            server.QueryHistoryAsync(query, scopes ? "local_proxy" : "legacy_proxy", cancellation.Token));
+        Assert.Equal(cancellation.Token, error.CancellationToken);
         if (scopes)
         {
             var member = new V2rayNMonitor.Core.MeasurementScope("actual_member", "index_id", "synthetic", "Synthetic", "synthetic", "proxy");

@@ -10,7 +10,8 @@ import { chromium } from '@playwright/test';
 const rounds = Number(process.argv[2] ?? 20);
 assert(Number.isSafeInteger(rounds) && rounds > 0);
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
-const server = spawn('dotnet', ['tests/History.Parity/bin/Release/net10.0/History.Parity.dll', '--dashboard-profile'],
+const reader = process.argv[3];
+const server = spawn('dotnet', ['tests/History.Parity/bin/Release/net10.0/History.Parity.dll', ...(reader ? [reader] : []), '--dashboard-profile'],
   { stdio: ['pipe', 'pipe', 'inherit'] });
 const lines = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
 const expected = new Map();
@@ -74,8 +75,8 @@ async function act(page, op) {
   }, op);
 }
 
-async function measure() {
-  const result = { serverStart: Number(await command('restart')) };
+async function measure(useReader) {
+  const result = { serverStart: Number(await command(useReader ? 'restart-rust' : 'restart')) };
   await command('clear');
   let page;
   try {
@@ -104,21 +105,30 @@ async function measure() {
       result[op] = ms;
       await command('wait');
     }
+    if (useReader) assert.equal(await command('reads'), '3', 'Expected Rust on selection, filtered refresh and pagination');
     return result;
   } finally { await page?.close(); }
 }
 
 try {
   await command();
-  await measure();
-  const samples = [];
-  for (let i = 0; i < rounds; i++) samples.push(await measure());
-  console.log('Synthetic Chromium, ' + rounds + ' rounds, milliseconds');
-  console.table(Object.keys(samples[0]).map(operation => {
-    const times = samples.map(row => row[operation]).sort((a, b) => a - b);
-    const quantile = fraction => times[Math.ceil(times.length * fraction) - 1].toFixed(1);
-    return { operation, p50: quantile(0.50), p95: quantile(0.95) };
-  }));
+  const modes = reader ? [false, true] : [false];
+  const results = new Map(modes.map(mode => [mode, []]));
+  for (let i = 0; i <= rounds; i++) {
+    for (const mode of modes) {
+      const sample = await measure(mode);
+      if (i > 0) results.get(mode).push(sample);
+    }
+    modes.reverse();
+  }
+  for (const [mode, samples] of results) {
+    console.log('Synthetic Chromium, ' + (mode ? 'Rust opt-in' : 'default') + ', ' + rounds + ' rounds, milliseconds');
+    console.table(Object.keys(samples[0]).map(operation => {
+      const times = samples.map(row => row[operation]).sort((a, b) => a - b);
+      const quantile = fraction => times[Math.ceil(times.length * fraction) - 1].toFixed(1);
+      return { operation, p50: quantile(0.50), p95: quantile(0.95) };
+    }));
+  }
 } finally {
   if (server.exitCode === null && server.signalCode === null) {
     const exit = once(server, 'exit');

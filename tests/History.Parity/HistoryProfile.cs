@@ -21,7 +21,7 @@ internal static class HistoryProfile
 
     // Private stdin/stdout protocol with web/tests/dashboard-profile.mjs.
     // The process owns a temporary ledger. No user paths or external URLs.
-    internal static async Task ServeAsync(string root, Action<string, DateTimeOffset> seed)
+    internal static async Task ServeAsync(string root, Action<string, DateTimeOffset> seed, RustHistoryOptions? reader)
     {
         if (!Console.IsInputRedirected || !Console.IsOutputRedirected)
             throw new InvalidOperationException("Launch via the dashboard profile script.");
@@ -31,17 +31,28 @@ internal static class HistoryProfile
         using (ScopeLedger.CreateNew(path, true, true)) { }
         seed(path, new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.FromHours(8)));
         ScopeLedgerMigration.InitializeHistorySummaries(path, path + ".bak");
+        var useReader = false;
         while (true)
         {
             var clock = Stopwatch.StartNew();
-            await using var server = await MonitorServer.StartAsync(root, web, useProbeLedger: true);
+            await using var server = await MonitorServer.StartAsync(root, web, useProbeLedger: true,
+                rustHistory: useReader ? reader : null);
             server.UpdateSettings(server.Settings with { TimeZoneId = "Asia/Shanghai" });
             Console.WriteLine(clock.ElapsedMilliseconds);
             while (true)
             {
                 var action = Console.ReadLine();
                 if (action is null or "quit") return;
-                if (action == "restart") break;
+                if (action is "restart" or "restart-rust")
+                {
+                    useReader = action == "restart-rust";
+                    break;
+                }
+                if (action == "reads")
+                {
+                    Console.WriteLine(server.RustHistory is { Failures: 0 } active ? active.Reads : -1);
+                    continue;
+                }
                 await PendingWork(server.Scopes!).WaitAsync(TimeSpan.FromMinutes(2));
                 if (action is "clear" or "dirty")
                     Invalidate(path, action == "clear");

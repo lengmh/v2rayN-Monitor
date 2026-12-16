@@ -43,6 +43,9 @@ public sealed partial class MonitorServer : IAsyncDisposable
     private readonly Ledger? legacyLedger;
     public Ledger Ledger => legacyLedger ?? throw new InvalidOperationException("This opt-in instance uses a v2 scope ledger.");
     public ScopeLedger? Scopes { get; }
+    internal RustHistoryReader? RustHistory { get; private set; }
+    public (long Reads, long Failures)? RustHistoryCounts => RustHistory is { } reader
+        ? (reader.Reads, reader.Failures) : null;
     public string Address { get; private set; } = "";
     private string SessionCookieName => $"monitor_session_{new Uri(Address).Port}";
     public CancellationToken Stopping => app.Lifetime.ApplicationStopping;
@@ -96,18 +99,21 @@ public sealed partial class MonitorServer : IAsyncDisposable
         Func<string, CancellationToken, Task<CoreCapabilityInspection>>? inspectCoreCapabilities = null,
         Func<string, CoreActionRequest, CancellationToken, Task<CoreActionResult>>? coreAction = null,
         Action? invalidateCoreActions = null,
-        Func<ProviderTrackingPrompt, CancellationToken, Task<bool>>? confirmProviderTracking = null)
+        Func<ProviderTrackingPrompt, CancellationToken, Task<bool>>? confirmProviderTracking = null,
+        RustHistoryOptions? rustHistory = null)
         // The WinForms tray joins this task synchronously; nested framework awaits must not
         // inherit its UI synchronization context (the same applies to Kestrel shutdown).
-        => Task.Run(() => StartCoreAsync(directory, webRoot, demo, ct, useScopeLedger, useProbeLedger, inspectCoreCapabilities, coreAction, invalidateCoreActions, confirmProviderTracking), ct);
+        => Task.Run(() => StartCoreAsync(directory, webRoot, demo, ct, useScopeLedger, useProbeLedger, inspectCoreCapabilities, coreAction, invalidateCoreActions, confirmProviderTracking, rustHistory), ct);
     private static async Task<MonitorServer> StartCoreAsync(string directory, string webRoot, bool demo, CancellationToken ct, bool useScopeLedger, bool useProbeLedger,
         Func<string, CancellationToken, Task<CoreCapabilityInspection>>? inspectCoreCapabilities,
         Func<string, CoreActionRequest, CancellationToken, Task<CoreActionResult>>? coreAction, Action? invalidateCoreActions,
-        Func<ProviderTrackingPrompt, CancellationToken, Task<bool>>? confirmProviderTracking)
+        Func<ProviderTrackingPrompt, CancellationToken, Task<bool>>? confirmProviderTracking, RustHistoryOptions? rustHistory)
     {
         var server = new MonitorServer(directory, demo, useScopeLedger, useProbeLedger, inspectCoreCapabilities, coreAction, invalidateCoreActions, confirmProviderTracking);
         try
         {
+            if (server.Scopes is not null && rustHistory is not null)
+                server.RustHistory = new(rustHistory, Path.Combine(server.dataDir, "history.db"), server.Scopes.SupportsDisplayMetadata);
             await server.StartWebAsync(webRoot, ct).ConfigureAwait(false);
             server.retentionWorker = Task.Run(server.RetentionLoopAsync);
             return server;
@@ -176,6 +182,10 @@ public sealed partial class MonitorServer : IAsyncDisposable
                 // The client abandoned this read; do not turn it into an application failure.
                 if (!response.HasStarted) response.StatusCode = 499;
             }
+            catch (OperationCanceledException) when (Stopping.IsCancellationRequested)
+            {
+                if (!response.HasStarted) response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            }
             catch (Exception ex) when (ex is ArgumentException or FormatException or TimeZoneNotFoundException or InvalidTimeZoneException or OverflowException or Microsoft.VisualBasic.FileIO.MalformedLineException or JsonException or BadHttpRequestException)
             {
                 if (!response.HasStarted) { response.StatusCode = 400; await response.WriteAsJsonAsync(new { error = "请求无效。" + SafeError(ex) }); }
@@ -214,11 +224,11 @@ public sealed partial class MonitorServer : IAsyncDisposable
                 Scopes.GetDisplayNodes(basis, request.HttpContext.RequestAborted);
         });
         app.MapGet("/api/history", (HttpRequest request) =>
-            QueryHistory(ParseQuery(request), RequestedBasis(request), request.HttpContext.RequestAborted));
+            QueryHistoryAsync(ParseQuery(request), RequestedBasis(request), request.HttpContext.RequestAborted));
         app.MapGet("/api/scope-history", (HttpRequest request) =>
         {
             if (Scopes is null) throw new ArgumentException("当前实例未显式启用多范围账本。");
-            return Scopes.Query(ToScopeQuery(ParseQuery(request), request.Query["basis"].ToString(),
+            return QueryScopesAsync(ToScopeQuery(ParseQuery(request), request.Query["basis"].ToString(),
                 request.HttpContext.RequestAborted), request.HttpContext.RequestAborted);
         });
         app.MapGet("/api/export", (HttpRequest request) =>
@@ -316,11 +326,22 @@ public sealed partial class MonitorServer : IAsyncDisposable
     private static TrafficRow ToTraffic(ScopeTrafficRow row) =>
         new(row.Start, row.End, "scope:" + row.ScopeId.ToString(CultureInfo.InvariantCulture),
             row.Name, row.Upload, row.Download, row.Quality, row.PartialCoverage) { Display = row.Display };
-    private HistoryResult QueryHistory(QuerySpec query, string basis, CancellationToken cancellationToken = default)
+    private async Task<ScopeHistory> QueryScopesAsync(ScopeQuery query, CancellationToken cancellationToken)
+    {
+        var ledger = Scopes!;
+        if (RustHistory is null || ledger.UsesSummaryBuilder(query) ||
+            (query.Basis != "local_proxy" && !ledger.Bases.Contains(query.Basis, StringComparer.Ordinal)))
+            return ledger.Query(query, cancellationToken);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, Stopping);
+        var result = await RustHistory.TryReadAsync(query, linked.Token);
+        linked.Token.ThrowIfCancellationRequested();
+        return result ?? ledger.Query(query, linked.Token);
+    }
+    internal async Task<HistoryResult> QueryHistoryAsync(QuerySpec query, string basis, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (Scopes is null) return Ledger.Query(query, cancellationToken);
-        var result = Scopes.Query(ToScopeQuery(query, basis, cancellationToken), cancellationToken);
+        var result = await QueryScopesAsync(ToScopeQuery(query, basis, cancellationToken), cancellationToken);
         string Add(string a, string b) => (BigInteger.Parse(a, CultureInfo.InvariantCulture) + BigInteger.Parse(b, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture);
         cancellationToken.ThrowIfCancellationRequested();
         return new(query.Start.ToString("O", CultureInfo.InvariantCulture), query.End.ToString("O", CultureInfo.InvariantCulture),
@@ -519,6 +540,7 @@ public sealed partial class MonitorServer : IAsyncDisposable
             providerGate.Release();
             await app.DisposeAsync().ConfigureAwait(false);
         }
+        if (RustHistory is not null) await RustHistory.DisposeAsync().ConfigureAwait(false);
         imports.Dispose(); legacyLedger?.Dispose(); Scopes?.Dispose();
     }
 }

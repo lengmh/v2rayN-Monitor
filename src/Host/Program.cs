@@ -1,6 +1,7 @@
 using CounterSample = V2rayNMonitor.Core.CounterSample;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32;
@@ -84,7 +85,8 @@ internal static class Program
         OfflineLedgerHandoffRequest? pendingUpgrade = null;
         try
         {
-            var context = new TrayContext(root, demo, scopeMode, probeMode, linkedExecutable, ready);
+            var reader = PackagedReader(args, scopeMode);
+            var context = new TrayContext(root, demo, scopeMode, probeMode, linkedExecutable, ready, reader);
             Application.Run(context);
             pendingUpgrade = context.PendingLedgerUpgrade;
         }
@@ -98,6 +100,15 @@ internal static class Program
             ready.Dispose(); mutex.Dispose();
             CompleteLedgerHandoff(pendingUpgrade);
         }
+    }
+
+    internal static RustHistoryOptions? PackagedReader(string[] args, bool scopeMode)
+    {
+        if (!scopeMode || !args.Contains("--rust-history", StringComparer.OrdinalIgnoreCase)) return null;
+        var hash = typeof(Program).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .SingleOrDefault(x => x.Key == "HistoryReaderSha256")?.Value;
+        return hash is { Length: 64 }
+            ? new(Path.Combine(AppContext.BaseDirectory, "history", "monitor-history.exe"), hash) : null;
     }
 
     private static void CompleteLedgerHandoff(OfflineLedgerHandoffRequest request)
@@ -156,6 +167,7 @@ internal sealed class TrayContext : ApplicationContext
     private readonly NotifyIcon tray;
     private readonly Icon trayIcon;
     private readonly MonitorServer server;
+    internal MonitorServer Server => server;
     private readonly CancellationTokenSource stop = new();
     private readonly Task collectTask;
     private readonly string directory;
@@ -163,7 +175,7 @@ internal sealed class TrayContext : ApplicationContext
     private readonly Control confirmationDispatcher = new();
     internal OfflineLedgerHandoffRequest? PendingLedgerUpgrade { get; private set; }
     public TrayContext(string dataDir, bool demo, bool scopeMode = false, bool probeMode = false,
-        string? linkedExecutable = null, EventWaitHandle? readiness = null)
+        string? linkedExecutable = null, EventWaitHandle? readiness = null, RustHistoryOptions? reader = null)
     {
         directory = dataDir;
         this.readiness = readiness;
@@ -171,7 +183,7 @@ internal sealed class TrayContext : ApplicationContext
         var actions = demo ? null : CoreComponentActions.ForWindows(
             (prompt, token) => NativeCoreConfirmation.ShowAsync(confirmationDispatcher, prompt, token));
         server = MonitorServer.StartAsync(dataDir, Path.Combine(AppContext.BaseDirectory, "wwwroot"), demo,
-            useScopeLedger: scopeMode, useProbeLedger: probeMode,
+            useScopeLedger: scopeMode, useProbeLedger: probeMode, rustHistory: reader,
             inspectCoreCapabilities: demo ? null : CoreCapabilityInspector.InspectWindowsAsync,
             coreAction: actions is null ? null : actions.ExecuteAsync,
             invalidateCoreActions: actions is null ? null : actions.Invalidate,
@@ -183,6 +195,14 @@ internal sealed class TrayContext : ApplicationContext
                     "确认后仅执行这一次备份升级，不自动恢复旧备份。"), token)).GetAwaiter().GetResult();
         var menu = new ContextMenuStrip();
         menu.Items.Add("打开统计页面", null, (_, _) => Open());
+        if (scopeMode && Environment.GetCommandLineArgs().Contains("--rust-history", StringComparer.OrdinalIgnoreCase))
+        {
+            var status = new ToolStripMenuItem { Enabled = false };
+            menu.Items.Add(status);
+            menu.Opening += (_, _) => status.Text = server.RustHistoryCounts is { } counts
+                ? $"Rust 历史查询成功 {counts.Reads} 次，异常回退 {counts.Failures} 次"
+                : "此版本未集成 Rust 读取器，历史查询使用 C#";
+        }
         menu.Items.Add("选择 v2rayN 数据目录…", null, (_, _) => ChooseDirectory());
         menu.Items.Add("打开 Monitor 数据目录", null, (_, _) => Process.Start(new ProcessStartInfo(directory) { UseShellExecute = true }));
         if (!demo)

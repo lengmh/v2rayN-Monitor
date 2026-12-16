@@ -8,7 +8,8 @@ using Microsoft.Data.Sqlite;
 using V2rayNMonitor.Core;
 
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
-if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak"))
+if (args is [_, "--server-v1"]) { RuntimeChecks.BrokenReader(); return; }
+if (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile"))
     throw new ArgumentException("Expected --profile, --dashboard-profile, or path to monitor-history and optional --bench or --soak");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
@@ -16,9 +17,9 @@ var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCu
 var checks = 0;
 try
 {
-    if (args is ["--dashboard-profile"])
+    if (args is ["--dashboard-profile"] or [_, "--dashboard-profile"])
     {
-        await HistoryProfile.ServeAsync(root.FullName, SeedBenchmark);
+        await HistoryProfile.ServeAsync(root.FullName, SeedBenchmark, args.Length == 2 ? RuntimeChecks.Pin(binary) : null);
         return;
     }
     if (args is ["--profile"])
@@ -87,6 +88,7 @@ try
         if (before != Digest(path)) throw new Exception("Unexpected changes to the main database");
     }
     Console.WriteLine($"PASS: {checks} full ScopeHistory comparisons, v2/v3 with and without display snapshots.");
+    await RuntimeChecks.Run(root.FullName, binary, Seed, start);
     CheckSummaries(root.FullName, binary);
     CheckDictionary(root.FullName, binary);
     CheckPages(root.FullName, binary);

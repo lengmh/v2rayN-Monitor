@@ -1,1 +1,7 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><RootNamespace>V2rayNMonitor.Server</RootNamespace></PropertyGroup><ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /><ProjectReference Include="../Core/Core.csproj" /></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><RootNamespace>V2rayNMonitor.Server</RootNamespace></PropertyGroup><ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /><ProjectReference Include="../Core/Core.csproj" /></ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="History.Parity" />
+    <InternalsVisibleTo Include="Server.Tests" />
+    <InternalsVisibleTo Include="Tray.Smoke" />
+  </ItemGroup>
+</Project>

@@ -19,6 +19,9 @@ public sealed partial class ScopeLedger : IDisposable
     private readonly HistoricalSummaries? historySummaries;
     public bool SupportsDisplayMetadata => display is not null;
     public bool SupportsHistorySummaries { get; }
+    // Preserve the first-page cache builder and its decoded month on the writer side.
+    public bool UsesSummaryBuilder(ScopeQuery query) => SupportsHistorySummaries &&
+        query is { Page: 0, ScopeId: null, ScopeName: null, ScopeIds: null } && HistoricalSummaries.Eligible(query);
     private volatile bool disposed;
     internal static readonly string SchemaSql = ReadSchema("ScopeLedgerV2.sql");
     internal static readonly string ProbeUpgradeSql = ReadSchema("ScopeLedgerV3.sql");
