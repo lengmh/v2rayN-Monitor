@@ -50,6 +50,9 @@ internal static partial class ConcurrentHistory
         return new(start, elapsed.TotalMilliseconds, profile, used?.TotalMilliseconds, paused.TotalMilliseconds);
     }
 
+    private static string SinceCheckpoint(ScopeWriteProfile p) =>
+        p.SinceCheckpoint is { } elapsed ? $"{elapsed.TotalSeconds:F3}s" : "n/a";
+
     private static string Detail(Write peak)
     {
         var p = peak.Profile;
@@ -62,7 +65,8 @@ internal static partial class ConcurrentHistory
             $"cache misses/written pages {p.CacheMisses}/{p.PagesWritten}, " +
             $"gate overlap day lock/commit {p.DayLockOverlap.TotalMilliseconds:F2}/{p.DayCommitOverlap.TotalMilliseconds:F2} ms, " +
             $"checkpoint overlap body/commit {p.BodyDuringCheckpoint}/{p.CommitDuringCheckpoint}, " +
-            $"overlap minute SQL/commit {p.MinuteCheckpointOverlap.TotalMilliseconds:F2}/{p.CommitCheckpointOverlap.TotalMilliseconds:F2} ms";
+            $"overlap minute SQL/commit {p.MinuteCheckpointOverlap.TotalMilliseconds:F2}/{p.CommitCheckpointOverlap.TotalMilliseconds:F2} ms, " +
+            $"commit since last service checkpoint {SinceCheckpoint(p)}";
     }
 
     internal static async Task Run(string root, string binary, Action<string, DateTimeOffset, int, bool> seed, bool extended,
@@ -290,7 +294,7 @@ internal static partial class ConcurrentHistory
             $"max day commit {result.LongestDayCommit.TotalMilliseconds:F1} ms, " +
             $"collection window wait {result.WindowWait.TotalMilliseconds:F1} ms, " +
             $"{result.SlowCommitWaits} waits after slow commits, {result.CollectionYields} yielded days " +
-            $"({result.AnticipatedYields} before queuing), deferred tail {result.DeferredTail}, " +
+            $"({result.AnticipatedYields} before queuing), deferred tail {result.DeferredTail}, deferred frames {result.DeferredFrames}, " +
             $"longest rolled-back lock {result.LongestYieldedLock.TotalMilliseconds:F1} ms, " +
             $"longest checkpoint pass {result.LongestCheckpoint.TotalMilliseconds:F1} ms";
     }

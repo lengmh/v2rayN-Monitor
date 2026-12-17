@@ -13,6 +13,7 @@ internal sealed class LedgerGate
     private readonly Lock checkpointClock = new();
     private int checkpointEpoch;
     private long checkpointStarted, checkpointTicks;
+    private long? checkpointEnded;
 
     internal void BeginCheckpoint()
     {
@@ -27,12 +28,14 @@ internal sealed class LedgerGate
     {
         lock (checkpointClock)
         {
-            checkpointTicks += Stopwatch.GetTimestamp() - checkpointStarted;
+            var now = Stopwatch.GetTimestamp();
+            checkpointTicks += now - checkpointStarted;
+            checkpointEnded = now;
             checkpointEpoch++;
         }
     }
 
-    internal readonly record struct CheckpointMark(int Epoch, long At, long Ticks)
+    internal readonly record struct CheckpointMark(int Epoch, long At, long Ticks, long? LastEnd)
     {
         internal bool Overlaps(CheckpointMark end) => (Epoch & 1) != 0 || Epoch != end.Epoch;
         internal TimeSpan Overlap(CheckpointMark end) => Stopwatch.GetElapsedTime(Ticks, end.Ticks);
@@ -44,7 +47,7 @@ internal sealed class LedgerGate
         {
             var now = Stopwatch.GetTimestamp();
             var active = (checkpointEpoch & 1) != 0 ? now - checkpointStarted : 0;
-            return new(checkpointEpoch, now, checkpointTicks + active);
+            return new(checkpointEpoch, now, checkpointTicks + active, checkpointEnded);
         }
     }
 

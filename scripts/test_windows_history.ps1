@@ -36,7 +36,7 @@ Write-Host $summary[0]
 
 function Save-Measurements([string]$Line) {
     Write-Host $Line
-    if ($Line -match '^(Synthetic tray ready |PASS: (synthetic Windows tray |upgrade |concurrent |steady |write-probe |rust[-a-z]* cancelled a live worker |dashboard (default|rust), |crash recovery, |capacity |\d+ synthetic dates per layout, )|(inline|compact), churn=)') {
+    if ($Line -match '^(Synthetic tray ready |PASS: (synthetic Windows tray |upgrade |concurrent |steady |write-probe |wal-probe |rust[-a-z]* cancelled a live worker |dashboard (default|rust), |crash recovery, |capacity |\d+ synthetic dates per layout, )|(inline|compact), churn=)') {
         $summary.Add($Line)
     } elseif ($Line -match '^(v2 month|raw month|empty|warm|3 invalid): p50 ') {
         $summary.Add("Synthetic history profile (ms, alloc MiB): $Line")
@@ -175,6 +175,11 @@ try {
     dotnet run --no-build --project tests/History.Parity -c Release -- $reader --write-probe $probeSeconds |
         ForEach-Object { Save-Measurements $_ }
     if ($summary.Count -ne $before + 4) { throw 'Incomplete synchronous write controls.' }
+    $stage = 'WAL catch-up after a pinned snapshot'
+    $before = $summary.Count
+    dotnet run --no-build --project tests/History.Parity -c Release -- --wal-probe |
+        ForEach-Object { Save-Measurements $_ }
+    if ($summary.Count -ne $before + 1) { throw 'Incomplete WAL catch-up check.' }
     $stage = 'recovery and capacity'
     Write-Host "Checking crash recovery, occupied bytes and rolling retention ($replay)..."
     $before = $summary.Count

@@ -10,8 +10,12 @@ internal static partial class ConcurrentHistory
 
     // Wall time, one server, one reader and three successively shorter retention
     // windows. Never speed up the collector to catch up after a slow commit.
-    internal static async Task SteadyAsync(string root, string? binary,
-        Action<string, DateTimeOffset, int, bool> seed, int seconds, Load? probe = null)
+    internal static Task SteadyAsync(string root, string? binary,
+        Action<string, DateTimeOffset, int, bool> seed, int seconds) =>
+        RunSteadyAsync(root, binary, seed, seconds, null, []);
+
+    private static async Task RunSteadyAsync(string root, string? binary,
+        Action<string, DateTimeOffset, int, bool> seed, int seconds, Load? probe, List<ProbeArm> arms)
     {
         var load = probe ?? Load.Retention;
         const int days = 12;
@@ -173,6 +177,8 @@ internal static partial class ConcurrentHistory
         if (next.Status != "committed" || next.Scopes.Count != 2 || next.Scopes.Values.Any(s => s != "recorded") ||
             reopened.Query(query).Series[^1].Upload != (7 * (submitted + 1)).ToString())
             throw new Exception("Steady history failed to resume");
+        arms.Add(new(load, clock.Elapsed, writes.Select(w =>
+            (Stopwatch.GetElapsedTime(origin, w.Start), w.Profile.Commit.TotalMilliseconds)).ToArray()));
         var latency = writes.Select(w => w.Ms).ToList();
         var peak = writes.MaxBy(w => w.Ms);
         var p = peak.Profile;
@@ -186,6 +192,7 @@ internal static partial class ConcurrentHistory
             $"slowest gate/begin/body/commit {p.Gate.TotalMilliseconds:F2}/{p.Begin.TotalMilliseconds:F2}/" +
             $"{p.Body.TotalMilliseconds:F2}/{p.Commit.TotalMilliseconds:F2} ms ({Detail(peak)}), " +
             $"peak in cleanup {During(peak)}, {Spikes(writes, During)}{memory}, " +
-            $"{Timeline(origin, writes, windows)}, reopen and replay verified.");
+            $"{writes[^1].Profile.CheckpointAttempts} service checkpoint calls completed before last commit, " +
+            $"{Timeline(origin, writes, windows)}{PostCleanup(origin, windows, arms)}, reopen and replay verified.");
     }
 }

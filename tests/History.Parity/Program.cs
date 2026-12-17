@@ -12,9 +12,10 @@ if (args is [_, "--server-v1"]) { RuntimeChecks.BrokenReader(); return; }
 if (args is ["--crash-fixture"]) { RetentionReplay.Child(); return; }
 var steady = args is [_, "--steady", _];
 var writeProbe = args is ["--write-probe", _] or [_, "--write-probe", _];
+var walProbe = args is ["--wal-probe"];
 var upgrade = args is [_, "--upgrade", _];
-if (!steady && !writeProbe && !upgrade && (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load" or "--paced" or "--resilience" or "--endurance")))
-    throw new ArgumentException("Expected --profile, --dashboard-profile, [reader] --write-probe <seconds per stage>, or reader and optional --bench, --soak, --load, --paced, --steady <seconds>, --upgrade <previous.dll>, --resilience or --endurance");
+if (!steady && !writeProbe && !walProbe && !upgrade && (args.Length is < 1 or > 2 || args.Length == 2 && args[1] is not ("--bench" or "--soak" or "--dashboard-profile" or "--load" or "--paced" or "--resilience" or "--endurance")))
+    throw new ArgumentException("Expected --profile, --dashboard-profile, --wal-probe, [reader] --write-probe <seconds per stage>, or reader and optional --bench, --soak, --load, --paced, --steady <seconds>, --upgrade <previous.dll>, --resilience or --endurance");
 var binary = Path.GetFullPath(args[0]);
 var root = Directory.CreateTempSubdirectory("monitor-synthetic-");
 var start = DateTimeOffset.Parse("2026-11-01T05:58:00Z", CultureInfo.InvariantCulture);
@@ -30,6 +31,11 @@ try
     if (upgrade)
     {
         await UpgradeReplay.Run(root.FullName, binary, Path.GetFullPath(args[2]));
+        return;
+    }
+    if (walProbe)
+    {
+        await ConcurrentHistory.WalProbeAsync(root.FullName);
         return;
     }
     if (writeProbe)

@@ -339,10 +339,13 @@ public sealed class HistoryRetentionTests : IDisposable
     }
 
     [Theory]
-    [InlineData(249, 1000, 1)]
-    [InlineData(250, 1000, 0)]
-    [InlineData(250, 1, 1)]
-    public async Task SlowActiveCollectorLeavesSmallTailToLiveCheckpointWorker(int commitMs, int threshold, int checkpoints)
+    [InlineData(0, 1000, 0, 0)]
+    [InlineData(249, 1000, 0, 0)]
+    [InlineData(250, 1000, 0, 0)]
+    [InlineData(0, 1000, 1500, 1)]
+    [InlineData(250, 1, 0, 1)]
+    public async Task ActiveCollectorLeavesOnlySmallTailToLiveCheckpointWorker(
+        int commitMs, int threshold, int ageMs, int checkpoints)
     {
         using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
         var clock = new CollectionClock();
@@ -360,9 +363,13 @@ public sealed class HistoryRetentionTests : IDisposable
             {
                 clock.FirstCommitMs = commitMs;
                 Assert.Equal("committed", ledger.Accept(Sample(1)).Status);
+                Volatile.Write(ref clock.Milliseconds, ageMs);
             });
             Assert.Equal(checkpoints, result.CheckpointCount);
             Assert.Equal(checkpoints == 0, result.DeferredTail);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Assert.Equal(result.DeferredFrames, await Outstanding(ledger, deadline.Token));
+            if (result.DeferredTail) Assert.InRange(result.DeferredFrames, 1, threshold - 1);
             Assert.Equal(1, result.Days);
             Assert.Equal(1L, Sql("SELECT upload FROM scope_minutes"));
             Assert.Equal(2, WriterPragma(ledger, "synchronous"));
@@ -374,6 +381,52 @@ public sealed class HistoryRetentionTests : IDisposable
             await worker.WaitAsync(TimeSpan.FromSeconds(10));
         }
         Assert.Equal(threshold, WriterPragma(ledger, "wal_autocheckpoint"));
+    }
+
+    [Fact]
+    public async Task DeferredCleanupFramesJoinTheNextLiveCheckpoint()
+    {
+        const int threshold = 128;
+        using (ScopeLedger.CreateNew(PathOf(), true, true)) { }
+        using var ledger = new ScopeLedger(PathOf(), new CollectionClock());
+        ScopeBatch Sample(int n) => new("synthetic", "s", "g", Today.AddSeconds(n),
+            [new(new("actual_member", "index_id", "a", "Synthetic", "a", "fixture-a"), n, 0)], []);
+        ledger.Accept(Sample(0));
+        Sql($"INSERT INTO scope_minutes VALUES({Today.AddDays(-2).UtcTicks},1,1,0,0,1)");
+        Assert.Equal(0, WriterPragma(ledger, "wal_checkpoint(TRUNCATE)"));
+        Assert.Equal(threshold, WriterPragma(ledger, $"wal_autocheckpoint={threshold}"));
+        using var stop = new CancellationTokenSource();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var worker = ledger.Retention.RunCheckpointsAsync(stop.Token);
+        try
+        {
+            var cleanup = ledger.Retention.Run(new(true, 0, 1), Today, TimeZoneInfo.Utc,
+                committed: _ => Assert.Equal("committed", ledger.Accept(Sample(1)).Status));
+            Assert.InRange(cleanup.DeferredFrames, 1, threshold - 1);
+            Assert.Equal(0, cleanup.CheckpointCount);
+            // A single armed wake below threshold must not cause a backfill.
+            Assert.Equal("committed", ScopeCollector.Commit(ledger, Sample(2), out var before).Status);
+            Assert.Null(before.SinceCheckpoint);
+            Assert.True(await Outstanding(ledger, deadline.Token) > cleanup.DeferredFrames);
+            // Each new sample adds at least one frame. Without a worker pass
+            // the outstanding count would now exceed the threshold.
+            const int last = threshold + 3;
+            for (var i = 3; i < last; i++)
+                Assert.Equal("committed", ScopeCollector.Commit(ledger, Sample(i)).Status);
+            while (await Outstanding(ledger, deadline.Token) >= threshold) deadline.Token.ThrowIfCancellationRequested();
+            Assert.Equal("committed", ScopeCollector.Commit(ledger, Sample(last), out var after).Status);
+            Assert.True(after.SinceCheckpoint >= TimeSpan.Zero);
+            Assert.Equal("duplicate", ScopeCollector.Commit(ledger, Sample(last)).Status);
+            Assert.Equal((long)last, Sql("SELECT SUM(upload) FROM scope_minutes"));
+        }
+        finally
+        {
+            stop.Cancel();
+            await worker.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Equal(threshold, WriterPragma(ledger, "wal_autocheckpoint"));
+        Assert.Equal(2, WriterPragma(ledger, "synchronous"));
+        Assert.Equal("ok", Sql("PRAGMA integrity_check"));
     }
 
     [Fact]

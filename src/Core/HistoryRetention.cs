@@ -44,7 +44,8 @@ public sealed record HistoryCleanup(HistoryUsage Before, HistoryUsage After, int
     [JsonIgnore] public int SlowCommitWaits { get; init; }
     [JsonIgnore] public int CollectionYields { get; init; }
     [JsonIgnore] public int AnticipatedYields { get; init; }
-    [JsonIgnore] public bool DeferredTail { get; init; }
+    [JsonIgnore] public long DeferredFrames { get; init; }
+    [JsonIgnore] public bool DeferredTail => DeferredFrames > 0;
     [JsonIgnore] public TimeSpan LongestYieldedLock { get; init; }
     [JsonIgnore] public TimeSpan LongestCheckpoint { get; init; }
     [JsonIgnore] public TimeSpan CheckpointTime { get; init; }
@@ -213,7 +214,7 @@ public sealed class HistoryRetention
         var alreadyWaited = false;
         var collectionYields = 0;
         var anticipatedYields = 0;
-        var deferredTail = false;
+        long deferredFrames = 0;
         var longestYielded = TimeSpan.Zero;
         long lastYield = 0;
         var retried = false;
@@ -266,16 +267,19 @@ public sealed class HistoryRetention
             }
             else
             {
-                // A slow backfill can compete with a collection even when
-                // that collection's own COMMIT is fast. For live collectors
-                // only, leave small tails to the regular threshold worker.
-                bool slow;
-                lock (gate) slow = gate.RecentSlowCommit ||
-                    longestCheckpoint >= LedgerGate.EarlyWindow && gate.RecentCollection;
-                if (slow && WalStatus(probe) is { } tail && tail.Frames - tail.Copied < threshold)
+                // After a concurrent sample or a threshold pass, avoid forcing a
+                // small backfill on a live collector even before its first spike.
+                // Count the entire tail here, including any reader-pinned frames.
+                bool canDefer;
+                lock (gate)
+                {
+                    var active = gate.CollectionCommits != initialCommits || checkpoints > 0;
+                    canDefer = gate.RecentSlowCommit || active && gate.RecentCollection;
+                }
+                if (canDefer && WalStatus(probe) is { } tail && tail.Frames - tail.Copied < threshold)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    deferredTail = tail.Frames > tail.Copied;
+                    deferredFrames = tail.Frames - tail.Copied;
                     return;
                 }
             }
@@ -420,7 +424,7 @@ public sealed class HistoryRetention
         {
             SlowestDay = longest, LongestDayCommit = longestCommit, WindowWait = windowWait,
             SlowCommitWaits = slowWaits, CollectionYields = collectionYields, LongestYieldedLock = longestYielded,
-            AnticipatedYields = anticipatedYields, DeferredTail = deferredTail,
+            AnticipatedYields = anticipatedYields, DeferredFrames = deferredFrames,
             LongestCheckpoint = longestCheckpoint, CheckpointTime = checkpointTime, CheckpointCount = checkpoints
         };
     }

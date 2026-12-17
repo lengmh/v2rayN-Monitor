@@ -9,11 +9,51 @@ internal static partial class ConcurrentHistory
         Action<string, DateTimeOffset, int, bool> seed, int seconds)
     {
         FlushControl(root, seconds);
+        var arms = new List<ProbeArm>();
         foreach (var load in new[] { Load.Writer, Load.Reads, Load.Retention })
         {
             var dir = Directory.CreateDirectory(Path.Combine(root, load.ToString()));
-            await SteadyAsync(dir.FullName, binary, seed, seconds, load);
+            await RunSteadyAsync(dir.FullName, binary, seed, seconds, load, arms);
         }
+    }
+
+    private sealed record ProbeArm(Load Load, TimeSpan Duration, (TimeSpan Start, double CommitMs)[] Samples);
+
+    // Compare identical elapsed offsets in the sequential arms. Use write starts
+    // and all commit measurements, independent of the top-12 timeline. Exclude
+    // partial windows and windows without a sample in any one arm from all arms.
+    private static string PostCleanup(long origin, List<(long Start, long End, HistoryCleanup Result)> windows,
+        List<ProbeArm> arms)
+    {
+        if (windows.Count == 0) return "";
+        var duration = TimeSpan.FromSeconds(10);
+        var limit = arms.Min(a => a.Duration);
+        var offsets = new List<TimeSpan>();
+        for (var i = 0; i < windows.Count; i++)
+        {
+            var start = Stopwatch.GetElapsedTime(origin, windows[i].End);
+            var end = start + duration;
+            if (end > limit || i + 1 < windows.Count && end > Stopwatch.GetElapsedTime(origin, windows[i + 1].Start))
+                continue;
+            if (arms.All(a => a.Samples.Any(s => s.Start >= start && s.Start < end))) offsets.Add(start);
+        }
+        var label = $", post-cleanup {duration.TotalSeconds:F0}s complete sampled windows {offsets.Count}/{windows.Count}";
+        if (offsets.Count == 0) return label + " (n/a)";
+        string Group(ProbeArm arm)
+        {
+            var commits = new List<double>();
+            var hits = 0;
+            foreach (var start in offsets)
+            {
+                var end = start + duration;
+                var values = arm.Samples.Where(s => s.Start >= start && s.Start < end).Select(s => s.CommitMs).ToList();
+                if (values.Any(ms => ms >= 250)) hits++;
+                commits.AddRange(values);
+            }
+            return $"{arm.Load} [>=250 ms windows {hits}/{offsets.Count}, {commits.Count} commits " +
+                $"p95/max {TailTimes(commits)}, {Counts(commits)}]";
+        }
+        return label + " " + string.Join(" ", arms.Select(Group));
     }
 
     // Use a disposable file in the same temporary directory. Six 4 KiB pages
@@ -71,9 +111,9 @@ internal static partial class ConcurrentHistory
                 return $"+{At(w.Start):F3}s {w.Ms:F1}/{p.Gate.TotalMilliseconds:F1}/" +
                     $"{p.DayLockOverlap.TotalMilliseconds:F1}/{p.DayCommitOverlap.TotalMilliseconds:F1}/" +
                     $"{p.Commit.TotalMilliseconds:F1}/{p.MinuteExecution.TotalMilliseconds:F1}/" +
-                    $"{p.MinuteCheckpointOverlap.TotalMilliseconds:F1}/{p.CommitCheckpointOverlap.TotalMilliseconds:F1}";
+                    $"{p.MinuteCheckpointOverlap.TotalMilliseconds:F1}/{p.CommitCheckpointOverlap.TotalMilliseconds:F1}/{SinceCheckpoint(p)}";
             });
-        var detail = $"up to 12 slow writes >=250 ms [start total/gate/day-lock/day-commit/own-commit/minute-SQL/SQL-overlap/commit-overlap: {string.Join(", ", slow)}]";
+        var detail = $"up to 12 slow writes >=250 ms [start total/gate/day-lock/day-commit/own-commit/minute-SQL/SQL-overlap/commit-overlap/since-last-service-checkpoint: {string.Join(", ", slow)}]";
         foreach (var (start, end, r) in windows)
             detail += $", cleanup +{At(start):F3}..+{At(end):F3}s [{DayTiming(r)}, " +
                 $"{r.CheckpointCount} checkpoints {r.CheckpointTime.TotalMilliseconds:F1} ms]";

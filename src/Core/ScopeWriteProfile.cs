@@ -26,6 +26,11 @@ public sealed class ScopeWriteProfile
     public bool MinuteDuringCheckpoint { get; internal set; }
     public TimeSpan MinuteCheckpointOverlap { get; internal set; }
     public TimeSpan CommitCheckpointOverlap { get; private set; }
+    // Completed service checkpoint calls before this commit began. Overlap
+    // with an in-flight pass is reported separately.
+    public int CheckpointAttempts => CommitStart.Epoch >>> 1;
+    public TimeSpan? SinceCheckpoint => CommitStart.LastEnd is long end
+        ? System.Diagnostics.Stopwatch.GetElapsedTime(end, CommitStart.At) : null;
     public TimeSpan MinuteAllocation => Allocation - DisplayAllocation;
     public TimeSpan Remaining => Body - Directory - Registration - CursorLoad - DisplayCursor - Allocation;
     public bool BodyDuringCheckpoint { get; private set; }
